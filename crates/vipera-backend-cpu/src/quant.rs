@@ -3,9 +3,9 @@
 //! A GGUF matrix is stored row-major over `dims[0]`: row `r` starts at `r * row_bytes` and holds
 //! `cols = dims[0]` values. Every block size here divides the row length of a real model.
 //!
-//! Implemented are the formats a Q4_K_M file can contain (F32, F16, Q8_0, Q4_K, Q6_K), plus a scalar
-//! Q4_0 prototype. Anything else is refused by name rather than dequantized approximately: a wrong
-//! scale convention produces fluent-looking nonsense, which is harder to notice than an error.
+//! Implemented are the formats a Q4_K_M file can contain (F32, F16, Q8_0, Q4_K, Q6_K), plus scalar
+//! Q4_0 and Q8_1 prototypes. Anything else is refused by name rather than dequantized approximately:
+//! a wrong scale convention produces fluent-looking nonsense, which is harder to notice than an error.
 
 use std::sync::Arc;
 use std::thread;
@@ -21,6 +21,7 @@ const fn block(ty: GgmlType) -> Option<(usize, usize)> {
         GgmlType::Q4_0 => Some((32, 18)),
         GgmlType::Q5_0 => Some((32, 22)),
         GgmlType::Q8_0 => Some((32, 34)),
+        GgmlType::Q8_1 => Some((32, 36)),
         GgmlType::Q5_1 => Some((32, 24)),
         GgmlType::Q3K => Some((256, 110)),
         GgmlType::Q4K => Some((256, 144)),
@@ -51,7 +52,7 @@ fn blocks<const N: usize>(data: &[u8]) -> &[[u8; N]] {
 
 fn unsupported(ty: GgmlType) -> ViperaError {
     ViperaError::unsupported(format!(
-        "the CPU backend cannot read {} weights; supported formats are F32, F16, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, and Q6_K",
+        "the CPU backend cannot read {} weights; supported formats are F32, F16, Q4_0, Q5_0, Q8_0, Q8_1, Q3_K, Q4_K, Q5_K, and Q6_K",
         ty.name()
     ))
 }
@@ -738,6 +739,32 @@ pub(crate) fn q4_0_dot(row: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
+/// Dequantize one Q8_1 block (32 values) into `out`.
+///
+/// A block holds a little-endian `f16` scale `d`, a little-endian `f16` minimum `m`, and 32 signed
+/// bytes. Value `i` is `d * qs[i] + m`; the minimum carries its own sign, so it is added, not
+/// subtracted.
+fn q8_1_block(block: &[u8; 36], out: &mut [f32; 32]) {
+    let d = read_f16(block, 0);
+    let m = read_f16(block, 2);
+    for (value, byte) in out.iter_mut().zip(block[4..36].iter()) {
+        *value = d * f32::from(*byte as i8) + m;
+    }
+}
+
+/// Dot product of one Q8_1 row with `x`.
+pub(crate) fn q8_1_dot(row: &[u8], x: &[f32]) -> f32 {
+    let mut values = [0.0_f32; 32];
+    let mut sum = 0.0_f32;
+    for (block, xb) in blocks::<36>(row).iter().zip(x.as_chunks::<32>().0) {
+        q8_1_block(block, &mut values);
+        for (value, xv) in values.iter().zip(xb.iter()) {
+            sum += value * xv;
+        }
+    }
+    sum
+}
+
 /// This is the reference the AVX2 kernels are checked against, and the path taken on CPUs without it.
 /// `xq`, when present, is the quantization of `x`; the formats with an integer kernel read it.
 pub(crate) fn dot_scalar(
@@ -773,6 +800,7 @@ pub(crate) fn dot_scalar(
             sum
         }
         GgmlType::Q5_1 => q5_1_dot(row, x),
+        GgmlType::Q8_1 => q8_1_dot(row, x),
         GgmlType::Q3K => q3k_dot(row, x),
         GgmlType::Q5K => q5k_dot(row, x),
         GgmlType::Q4K => q4k_dot(row, x, sums),
@@ -1115,6 +1143,15 @@ pub fn read_row(
                     let x1 = (qs >> 4) | xh_1;
                     chunk[j] = d * f32::from(x0) + m;
                     chunk[j + 16] = d * f32::from(x1) + m;
+                }
+            }
+        }
+        GgmlType::Q8_1 => {
+            for (block, chunk) in blocks::<36>(bytes).iter().zip(out.as_chunks_mut::<32>().0) {
+                let d = read_f16(block, 0);
+                let m = read_f16(block, 2);
+                for (value, byte) in chunk.iter_mut().zip(block[4..36].iter()) {
+                    *value = d * f32::from(*byte as i8) + m;
                 }
             }
         }
@@ -2045,6 +2082,74 @@ mod tests {
             assert_eq!(*slot, q4_0_dot(&data[at..at + stride], &x), "row {row}");
         }
         assert_ne!(out[0], out[1], "the two rows carry different nibbles");
+    }
+
+    #[test]
+    fn q8_1_dequantizes_scale_min_and_signed_codes() {
+        assert_eq!(row_bytes(GgmlType::Q8_1, 32).expect("stride"), 36);
+        let codes: [i8; 32] = std::array::from_fn(|i| (i as i8 % 7) - 3);
+        let mut block = vec![0u8; 36];
+        block[0..2].copy_from_slice(&f16(0.5));
+        block[2..4].copy_from_slice(&f16(-1.5)); // both exactly representable in f16
+        for (slot, code) in block[4..].iter_mut().zip(codes) {
+            *slot = code as u8;
+        }
+        let mut out = vec![0.0; 32];
+        read_row(GgmlType::Q8_1, &block, 32, 0, &mut out).expect("row");
+        for (at, (value, code)) in out.iter().zip(codes).enumerate() {
+            assert_eq!(*value, 0.5 * f32::from(code) - 1.5, "value {at}");
+        }
+        assert!(codes.iter().any(|&code| code < 0), "codes are signed");
+    }
+
+    #[test]
+    fn q8_1_dot_and_dequantize_match_the_block_values() {
+        // Two blocks with different minima, so a shared scale cannot hide a wrong `m`.
+        const COLS: usize = 64;
+        let mut data = vec![0u8; 72];
+        for b in 0..2 {
+            let at = b * 36;
+            data[at..at + 2].copy_from_slice(&f16(0.5));
+            data[at + 2..at + 4].copy_from_slice(&f16(-1.0 - b as f32));
+            for i in 0..32 {
+                data[at + 4 + i] = ((i as i8 % 9) - 4) as u8;
+            }
+        }
+        let mut row = vec![0.0; COLS];
+        read_row(GgmlType::Q8_1, &data, COLS, 0, &mut row).expect("row");
+        let whole = dequantize(GgmlType::Q8_1, &data, COLS, 1).expect("dequantize");
+        assert_eq!(whole, row, "dequantize uses read_row");
+        let x: Vec<f32> = (0..COLS).map(|at| ((at % 5) as i32 - 2) as f32).collect();
+        let expected: f32 = row.iter().zip(&x).map(|(w, a)| w * a).sum();
+        assert_eq!(q8_1_dot(&data, &x), expected);
+        assert_eq!(dot_scalar(GgmlType::Q8_1, &data, &x, &[], None), expected);
+    }
+
+    #[test]
+    fn q8_1_matvec_matches_the_row_dots() {
+        const COLS: usize = 64;
+        const ROWS: usize = 3;
+        let stride = row_bytes(GgmlType::Q8_1, COLS).expect("stride");
+        assert_eq!(stride, 72);
+        let mut data = vec![0u8; stride * ROWS];
+        for row in 0..ROWS {
+            for b in 0..COLS / 32 {
+                let at = row * stride + b * 36;
+                data[at..at + 2].copy_from_slice(&f16(0.5));
+                data[at + 2..at + 4].copy_from_slice(&f16(row as f32 - 1.0));
+                for i in 0..32 {
+                    data[at + 4 + i] = ((i as i8 % 11) - 5 + row as i8) as u8;
+                }
+            }
+        }
+        let x: Vec<f32> = (0..COLS).map(|at| ((at % 7) as i32 - 3) as f32).collect();
+        let mut out = vec![0.0; ROWS];
+        matvec(GgmlType::Q8_1, &data, COLS, ROWS, &x, &mut out).expect("matvec");
+        for (row, slot) in out.iter().enumerate() {
+            let at = row * stride;
+            assert_eq!(*slot, q8_1_dot(&data[at..at + stride], &x), "row {row}");
+        }
+        assert_ne!(out[0], out[1], "the rows carry different codes");
     }
 
     #[test]
