@@ -20,7 +20,7 @@ quietly assumed — `rustls` for TLS in `vipera serve` (`EXC-002`), `cudarc` for
 | H3 — DisSparse port (prefill, neutral on this machine) | Top-N rows per query entry in `attend_rows_sparse` | `VIPERA_PREFILL_SPARSE` | ledger "H3: DisSparse port — 2026-11-24" |
 | H4 — TriAttention phase 1 (fused prefill skip, measurement pending) | Skip prefill tiles below threshold in `attend_rows_shared` | `VIPERA_TRIATTENTION` | ledger "H4: TriAttention phase-1 — 2026-11-24", branch `perf/attn-triattention` |
 | 8x8 decode repack (A1) | `block_q4_Kx8` decode row-kernel path, `vpdpbusd` | `VIPERA_Q4K8` | step −34.8%, decode +53% (Pha 1b) |
-| W1a tiled-band activation | Per-256 activation scales (`VIPERA_TILED_A`, opt-in) | `VIPERA_TILED_A` | re-measured 2026-11-25: 0.58x prefill, so opt-in |
+| W1a tiled-band activation | Per-256 activation scales (`VIPERA_TILED_A`, opt-in) | `VIPERA_TILED_A` | the 0.58x prefill of 2026-11-25 was a re-quantize per worker call; 2026-11-29 it costs ~4% of a chunk instead of 75%, and stays off for the numeric policy (ADR-005) |
 
 ## Where it stands
 
@@ -160,7 +160,9 @@ curl -s localhost:8080/v1/chat/completions \
   stays opt-in.
 - **W1a tiled-band activation** (`VIPERA_TILED_A`, opt-in — `=1` turns it on): the prefill tiled band reads one
   scale per 256-value block (`TiledActivation`, `fill_rows_batch`) plus 16 raw-`x` sums per block.
-  Re-measured 2026-11-25 at 0.58x prefill (pp128), so it stays opt-in.
+  The 0.58x prefill of 2026-11-25 was the activation being quantized again inside every worker call —
+  fixed on 2026-11-29 (built once per activation, AVX2 quantizer), which leaves it at ~+4% of a chunk
+  on 708- and 3,499-token prompts. It stays opt-in for the numeric policy, not for speed.
 - **Prefill-sparse attention** (`VIPERA_PREFILL_SPARSE`, default off) and **RefineKV**
   (`VIPERA_KV_REFINEKV`, default off) — the two experiments in the "Recent wins" table.
 

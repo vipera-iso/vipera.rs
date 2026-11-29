@@ -41,6 +41,8 @@ struct PrepJob {
     fusion: Fusion,
     /// The product-wide Q4_K activation tile this run also fills, when the caller prepared one.
     tile: Option<Arc<SharedTile>>,
+    /// The product dispatches to the W-1a band, so each activation builds only that form.
+    tiled_band: bool,
 }
 
 /// What a worker is asked to do.
@@ -147,6 +149,7 @@ impl<'d, const B: usize> Pool<'d, B> {
         fusion: &Fusion,
         threads: usize,
         tile: Option<Arc<SharedTile>>,
+        tiled_band: bool,
     ) -> Result<Arc<[OwnedActivation; B]>, ViperaError> {
         let participants = threads.min(self.workers.len()).min(B).max(1);
         let values = activations.first().map_or(0, |x| x.len());
@@ -180,6 +183,7 @@ impl<'d, const B: usize> Pool<'d, B> {
                 buffers: run,
                 fusion: fusion.clone(),
                 tile: tile.clone(),
+                tiled_band,
             };
             let rejected = match self.workers.get(chunk) {
                 Some(sender) => match sender.send(Task::Prep(job)) {
@@ -205,6 +209,7 @@ impl<'d, const B: usize> Pool<'d, B> {
                 buffers: run,
                 fusion: fusion.clone(),
                 tile: tile.clone(),
+                tiled_band,
             };
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish_prep(job)))
                 .map_err(|_| ViperaError::internal("activation preparation panicked"))?;
@@ -409,12 +414,20 @@ fn finish_prep(job: PrepJob) -> Vec<OwnedActivation> {
         buffers,
         fusion,
         tile,
+        tiled_band,
     } = job;
     let built: Vec<OwnedActivation> = buffers
         .into_iter()
         .enumerate()
         .map(|(offset, buffer)| {
-            OwnedActivation::from_buffer_fused(ty, buffer, values, &fusion, first_entry + offset)
+            OwnedActivation::from_buffer_fused(
+                ty,
+                buffer,
+                values,
+                &fusion,
+                first_entry + offset,
+                tiled_band,
+            )
         })
         .collect();
     // This participant's entries of the product-wide tile. Ranges are disjoint by construction
@@ -556,7 +569,7 @@ mod tests {
                     std::thread::scope(|scope| {
                         let pool = Pool::<B>::new(scope, workers);
                         let prepared = pool
-                            .prepare(ty, &views, &Fusion::None, threads, None)
+                            .prepare(ty, &views, &Fusion::None, threads, None, false)
                             .expect("prepare");
                         for entry in 0..B {
                             let serial = OwnedActivation::new(ty, views[entry]);
@@ -656,6 +669,7 @@ mod tests {
                                         &silu,
                                         participants,
                                         tile.clone(),
+                                        false,
                                     )
                                     .expect("prepare");
                                 std::hint::black_box(&owned);
@@ -735,7 +749,14 @@ mod tests {
                             std::hint::black_box(serial);
                         } else {
                             let pooled = pool
-                                .prepare(GgmlType::Q4K, &views, &Fusion::None, participants, None)
+                                .prepare(
+                                    GgmlType::Q4K,
+                                    &views,
+                                    &Fusion::None,
+                                    participants,
+                                    None,
+                                    false,
+                                )
                                 .expect("prepare");
                             std::hint::black_box(pooled);
                         }
