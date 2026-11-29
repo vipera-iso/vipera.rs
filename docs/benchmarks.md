@@ -5876,3 +5876,81 @@ holds". The switch is unchanged: `VIPERA_ATTN_GEMM=0` or `VIPERA_ATTN_QBLOCK=0`,
 the per-entry path, and the tile is read once per process.
 
 Branch `perf/attn-qblock-default-on`.
+
+## W-1a is at parity: the 0.58x was the quantizer inside the kernel — 2026-11-29
+
+`VIPERA_TILED_A` (the ik-style per-256 activation the integer epilogue needs) has been 1.7x slower at
+prefill since 2026-11-25. The cause was not the arithmetic: `fill_rows_batch` called
+`TiledActivation::new(*activation.x())` on every dispatch, i.e. once per product per worker slice —
+**4,032 times for one 128-token chunk**, 7.0 s of CPU in `TiledActivation::new` alone against 6.4 s in
+the band it feeds. The per-32 `QuantizedX` never paid this because it is built once per activation in
+`OwnedActivation`.
+
+Three fixes, each measured with the same two-arm protocol (`vipera generate --max-tokens 1 --json`,
+`compute` micros, 8 threads pinned `taskset -c 0-7`, Qwen2.5-1.5B Q4_K_M, f16 KV, order reversed on
+even pairs):
+
+| arm | 708-token prompt (3 pairs) | 3,499-token prompt (3 pairs) |
+|---|---:|---:|
+| default (`VIPERA_TILED_A` off) | 3.579 / 3.607 / 3.645 s | 22.288 / 23.023 / 23.539 s |
+| per-256 band | 3.720 / 3.767 / 3.787 s | 23.366 / 23.889 / 24.140 s |
+| **cost** | **+3.9 / +3.9 / +4.4%, median +3.9%** | **-0.7 / +4.9 / +7.2%, median +4.9%** |
+
+(The 3,499-token row is noisy — the middle pair's off arm read 23.54 s against its neighbours' 22.29
+and 23.02 — so read it as "a few percent", not as 7%.)
+
+1. **Built once, not per call.** `TiledActivation` is now one activation (not a batch of them) and
+   lives in `OwnedActivation` next to `QuantizedX`, borrowed by the band as `[&TiledActivation; B]`.
+   This alone took the switch from **1.75x slower** (4.05 vs 3.55 s, before the change) to +13.5%.
+2. **Only Q4_K pays for it.** The builder was keyed on `quantizes(ty)`, which is true for Q6_K, Q5_K
+   and Q3_K too, so those phases quantized a form no kernel could read: q6_k went 52.03 → 65.89 ms on
+   a 128-token chunk. Now it is keyed on the band's own dispatch conditions (`tiled_band_serves`), and
+   q6_k is back to 52.31 ms.
+3. **Vectorized, and the per-32 form is skipped.** The per-256 quantizer was scalar while the per-32 one
+   has been AVX2 since it was written; `simd::quantize_tiled_blocks` is the same 8-lane
+   divide/round/`packs` sequence over 256 values, held to the scalar definition bit for bit by
+   `quantize_tiled_blocks_gives_exactly_what_the_scalar_definition_gives` (40 adversarial seeds, scales
+   compared by `to_bits`). A product the band will read also no longer builds `QuantizedX` or the
+   32-value sums: that is the second quantization pass which was worth 13.5% → 2.7%.
+
+A probe that kept every buffer but skipped the quantizer's arithmetic read **3.7821 s against the
+default's 3.7841 s** — that is what identified the builder, not the band, as the whole remaining cost,
+and it is why the residual ~4% is the 16-value sums plus the vector path's second pass over the block
+rather than anything in the kernel. Its codegen is gated: `block_max` and `quantize_block_codes`
+PASS `objdump_gate.py` at 0 vector stack traffic, after the inlined form was measured at 33 stores and
+53 loads through `%rsp` (the maximum pass's 32 loaded vectors parked in a 1 KB stack array); the
+wrapper around them carries 5 stores and 2 loads, the same call-convention spill class as the shipped
+per-32 quantizer's 3 and 3.
+
+**What this is not.** It is not a speed win: the switch still costs ~3%, inside this machine's ±3%
+noise floor, and it stays **opt-in** because it changes the engine's numbers (NLL +0.45..0.69%,
+ADR-005). What it does is remove the objection that killed W-1 from the perf side: the ik epilogue's
+ceiling (`PER_BLOCK_EPI_PROBE`: kernel +1.24..1.36x, chunk +14..20% at 8T) is finally reachable, so
+the whole question is now the one ADR-005 has been holding — is +0.45..0.69% NLL worth +10..16% chunk
+after the ~4% this path costs?
+
+Decode is untouched: a step has `B == 1`, outside the band's `16..=128` window, so it builds the per-32
+form exactly as before.
+
+Branch `perf/tiled-a-parity`.
+
+## Attention tile shape: 32x64 is already the best of the four tried — 2026-11-29
+
+With the tiled kernel now the default, attention is the largest phase of a late chunk: on a
+3,499-token prompt, `PROFILEPASS` reads attention **42–51%** of the last chunks (q4_k 40–46%, q6_k
+8–16%). That made the two tile constants worth a sweep. Two runs per arm, same prompt, 8 threads
+pinned, `compute` micros of the whole prompt (baseline 21.96 / 23.46 s — the host moves ±5%, so only
+the size of the differences is readable):
+
+| `Q_TILE` x `KV_TILE` | runs | vs baseline |
+|---|---|---:|
+| **32 x 64 (shipped)** | 21.96 / 23.46 s | — |
+| 64 x 64 | 26.42 / 26.46 s | **+18%** |
+| 16 x 64 | 24.15 / 27.98 s | worse, and noisy |
+| 32 x 128 | 23.22 / 23.27 s | +4% |
+
+No arm wins, so the constants stay. `Q_TILE` alone is bit-identical (each query's result depends only
+on the KV tile order, not on how many queries share the pass), which is why it was tried first; the
+`KV_TILE` arm does change the accumulation order and would have needed its own NLL row had it won.
+
+Branch `perf/tiled-a-parity`.

@@ -225,6 +225,164 @@ unsafe fn quantize_groups_avx2(x: &[f32], q: &mut [i8], d: &mut [f32], groups: u
     }
 }
 
+/// Quantize `x` in 256-value blocks: the codes in `q` (256 per block) and one scale per block in
+/// `scale`, giving exactly what [`crate::quant::TiledActivation::quantize_block`] gives for every
+/// block.
+///
+/// Returns `false`, having written nothing, when this CPU has no AVX2 or the slices are too short.
+/// A block holding a NaN, an infinity or a subnormal scale gets a `NaN` scale and no codes, which
+/// the caller reads as "quantize this one the scalar way": reproducible bits, one rare branch.
+///
+/// The block sums the W-1a activation also needs are **not** computed here; they are `f32` sums in
+/// a fixed order (`Σ` over each 16-value group in sequence), and re-associating them with hadd
+/// would change the band's bits. That pass is the same one the per-32 activation pays, so it is not
+/// the extra cost this function exists to remove.
+///
+/// Safe to call: it detects AVX2 itself and touches only `blocks * 256` values of `x` and `q` and
+/// `blocks` values of `scale`.
+pub(crate) fn quantize_tiled_blocks(x: &[f32], q: &mut [i8], scale: &mut [f32]) -> bool {
+    let blocks = x.len() / 256;
+    if !available() || q.len() < blocks * 256 || scale.len() < blocks {
+        return false;
+    }
+    // SAFETY: AVX2 is available, and the length checks above bound every load and store.
+    unsafe { quantize_tiled_blocks_avx2(x, q, scale, blocks) };
+    true
+}
+
+/// The block's largest absolute value and whether any lane was a NaN, over 256 values.
+///
+/// `#[inline(never)]` for the same reason as [`quantize_block_codes`]: inlined into the block loop,
+/// LLVM keeps one stack slot per loaded vector (22 stores and 21 loads through `%rsp`).
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn block_max(base: *const f32) -> (f32, i32) {
+    use std::arch::x86_64::{
+        _CMP_UNORD_Q, _mm_cvtss_f32, _mm_max_ps, _mm_max_ss, _mm_movehl_ps, _mm_shuffle_ps,
+        _mm256_and_ps, _mm256_castps256_ps128, _mm256_castsi256_ps, _mm256_cmp_ps,
+        _mm256_extractf128_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_movemask_ps, _mm256_or_ps,
+        _mm256_set1_epi32, _mm256_setzero_ps,
+    };
+    // SAFETY: the caller bounds `base` to one 256-value block.
+    unsafe {
+        let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
+        // `acc.max(v.abs())` ignores a NaN `v`; `_mm256_max_ps(a, b)` returns `b` when either is
+        // NaN, so the new value goes first and the running maximum second.
+        let mut largest = _mm256_setzero_ps();
+        let mut unordered = _mm256_setzero_ps();
+        for index in 0..32 {
+            let lane = _mm256_loadu_ps(base.add(index * 8));
+            largest = _mm256_max_ps(_mm256_and_ps(lane, abs_mask), largest);
+            unordered = _mm256_or_ps(unordered, _mm256_cmp_ps::<_CMP_UNORD_Q>(lane, lane));
+        }
+        let halves = _mm_max_ps(
+            _mm256_castps256_ps128(largest),
+            _mm256_extractf128_ps::<1>(largest),
+        );
+        let halves = _mm_max_ps(halves, _mm_movehl_ps(halves, halves));
+        let largest = _mm_cvtss_f32(_mm_max_ss(halves, _mm_shuffle_ps::<0x55>(halves, halves)));
+        (largest, _mm256_movemask_ps(unordered))
+    }
+}
+
+/// The code half of [`quantize_tiled_blocks_avx2`]: 256 values at `base` into 256 `i8` at `out`.
+///
+/// Separate and not inlined so the caller's maximum pass and this one do not share loads; see the
+/// call site. `divisor` is the block's scale, and `low`/`high`/`reorder` are the quantizer's
+/// constants.
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn quantize_block_codes(
+    base: *const f32,
+    out: *mut i8,
+    divisor: std::arch::x86_64::__m256,
+    low: std::arch::x86_64::__m256i,
+    high: std::arch::x86_64::__m256i,
+    reorder: std::arch::x86_64::__m256i,
+) {
+    use std::arch::x86_64::{
+        _mm256_cvttps_epi32, _mm256_div_ps, _mm256_loadu_ps, _mm256_max_epi32, _mm256_min_epi32,
+        _mm256_packs_epi16, _mm256_packs_epi32, _mm256_permutevar8x32_epi32, _mm256_storeu_si256,
+    };
+    // SAFETY: the caller bounds `base` to 256 values and `out` to 256 bytes of one block.
+    unsafe {
+        macro_rules! group {
+            ($sub:literal) => {{
+                let at = base.add($sub * 32);
+                let quantize = |offset: usize| {
+                    _mm256_min_epi32(
+                        _mm256_max_epi32(
+                            _mm256_cvttps_epi32(round_half_away_x8(_mm256_div_ps(
+                                _mm256_loadu_ps(at.add(offset)),
+                                divisor,
+                            ))),
+                            low,
+                        ),
+                        high,
+                    )
+                };
+                let first = _mm256_packs_epi32(quantize(0), quantize(8));
+                let second = _mm256_packs_epi32(quantize(16), quantize(24));
+                let packed =
+                    _mm256_permutevar8x32_epi32(_mm256_packs_epi16(first, second), reorder);
+                _mm256_storeu_si256(
+                    out.add($sub * 32).cast::<std::arch::x86_64::__m256i>(),
+                    packed,
+                );
+            }};
+        }
+        group!(0);
+        group!(1);
+        group!(2);
+        group!(3);
+        group!(4);
+        group!(5);
+        group!(6);
+        group!(7);
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_tiled_blocks_avx2(x: &[f32], q: &mut [i8], scale: &mut [f32], blocks: usize) {
+    use std::arch::x86_64::{_mm256_set1_epi32, _mm256_set1_ps, _mm256_setr_epi32};
+    // SAFETY: the caller guarantees AVX2 and the lengths; every load and store below is inside one
+    // 256-value block.
+    unsafe {
+        let low = _mm256_set1_epi32(-127);
+        let high = _mm256_set1_epi32(127);
+        // After two 16-bit-lane packs the dwords sit as 0,4,1,5,2,6,3,7 of the order wanted.
+        let reorder = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        for block in 0..blocks {
+            let base = x.as_ptr().add(block * 256);
+            let (largest, unordered) = block_max(base);
+            let out = &mut q[block * 256..block * 256 + 256];
+            if largest == 0.0 {
+                scale[block] = 0.0;
+                out.fill(0);
+                continue;
+            }
+            let block_scale = largest / 127.0;
+            if unordered != 0 || !largest.is_finite() || block_scale < f32::MIN_POSITIVE {
+                scale[block] = f32::NAN;
+                continue;
+            }
+            scale[block] = block_scale;
+            // The code pass is its own function, `#[inline(never)]`, for one measured reason: inline,
+            // LLVM keeps the max pass's 32 loaded vectors in a 1 KB stack array and reloads them for
+            // this pass (`sub $0x408,%rsp`, then 33 vector stores and 53 loads through `%rsp` in
+            // `objdump_gate.py`). The call is once per 256 values.
+            quantize_block_codes(
+                base,
+                out.as_mut_ptr(),
+                _mm256_set1_ps(block_scale),
+                low,
+                high,
+                reorder,
+            );
+        }
+    }
+}
+
 /// Prefetch `data[ahead_byte ..]` into L1, hint T0.
 ///
 /// Streaming rows from DRAM is bandwidth-bound; the hint found by Genesis (one PREFETCHNTA)
@@ -4255,7 +4413,7 @@ pub(crate) fn try_q4k_matvec_tiled_range_a<const B: usize>(
     stride: usize,
     first_row: usize,
     count: usize,
-    act_a: &TiledActivation,
+    act_a: &[&TiledActivation; B],
     out: &mut [f32],
 ) -> bool {
     if !vnni512_available() || stride == 0 || !stride.is_multiple_of(144) || B == 0 || B > 128 {
@@ -4265,9 +4423,9 @@ pub(crate) fn try_q4k_matvec_tiled_range_a<const B: usize>(
     let cols = blocks * 256;
     if out.len() != B.saturating_mul(count)
         || !(0..B).all(|entry| {
-            act_a.q(entry).len() >= cols
-                && act_a.scale(entry).len() >= blocks
-                && act_a.bsums(entry).len() >= blocks * 16
+            act_a[entry].q().len() >= cols
+                && act_a[entry].scale().len() >= blocks
+                && act_a[entry].bsums().len() >= blocks * 16
         })
     {
         return false;
@@ -4294,7 +4452,7 @@ pub(crate) unsafe fn q4k_matvec_tiled_range_a<const B: usize>(
     stride: usize,
     first_row: usize,
     count: usize,
-    act_a: &TiledActivation,
+    act_a: &[&TiledActivation; B],
     out: &mut [f32],
 ) {
     unsafe {
@@ -4303,10 +4461,10 @@ pub(crate) unsafe fn q4k_matvec_tiled_range_a<const B: usize>(
         let halves = B.div_ceil(COLS);
         let mut act = vec![0_i8; blocks * halves * 64 * COLS * 4];
         for b in 0..blocks {
-            for entry in 0..B {
+            for (entry, activation) in act_a.iter().enumerate() {
                 let half = entry / COLS;
                 let col = entry % COLS;
-                let chunk = act_a.q(entry).as_ptr().add(b * 256);
+                let chunk = activation.q().as_ptr().add(b * 256);
                 let base = (b * halves + half) * 64 * COLS * 4;
                 for grp in 0..64 {
                     std::ptr::copy_nonoverlapping(
@@ -4320,14 +4478,14 @@ pub(crate) unsafe fn q4k_matvec_tiled_range_a<const B: usize>(
         let mut dxs = vec![0.0_f32; blocks * halves * 8 * COLS];
         let mut sumt = vec![0.0_f32; blocks * halves * 8 * COLS];
         for b in 0..blocks {
-            for entry in 0..B {
+            for (entry, activation) in act_a.iter().enumerate() {
                 let half = entry / COLS;
                 let col = entry % COLS;
-                let bsums = act_a.bsums(entry);
+                let bsums = activation.bsums();
                 for sub in 0..8 {
                     let at = ((b * halves + half) * 8 + sub) * COLS + col;
                     // The per-256 activation scale: the band reads it for every sub of the block.
-                    dxs[at] = act_a.scale(entry)[b];
+                    dxs[at] = activation.scale()[b];
                     // Weight sub `s` spans the two 16-value groups 2s and 2s+1 of the block.
                     sumt[at] = bsums[b * 16 + 2 * sub] + bsums[b * 16 + 2 * sub + 1];
                 }
@@ -6183,8 +6341,8 @@ mod tests {
         let source: Vec<Vec<f32>> = (0..16)
             .map(|_| (0..cols).map(|_| rng.unit()).collect())
             .collect();
-        let xs_ref: [&[f32]; 16] = std::array::from_fn(|e| source[e].as_slice());
-        let act_a = TiledActivation::new(xs_ref);
+        let owned: Vec<TiledActivation> = source.iter().map(|x| TiledActivation::new(x)).collect();
+        let act_a: [&TiledActivation; 16] = std::array::from_fn(|e| &owned[e]);
         let mut got = vec![0.0_f32; 16 * rows];
         // SAFETY: whole blocks, VNNI-512 checked above.
         unsafe { q4k_matvec_tiled_range_a::<16>(&data, stride, 0, rows, &act_a, &mut got) };
@@ -9210,6 +9368,45 @@ mod tests {
                 gflops(probe),
                 real / probe,
             );
+            // The same probe through the W-1a band (`VIPERA_TILED_A`), which is the path the ik
+            // epilogue would actually live on: the activation's scale is already per 256, so the
+            // one-op form is correct there rather than a pricing stand-in.
+            let tiled: Vec<crate::quant::TiledActivation> = (0..B)
+                .map(|_| {
+                    let x: Vec<f32> = (0..cols).map(|_| arng.unit()).collect();
+                    crate::quant::TiledActivation::new(&x)
+                })
+                .collect();
+            let act_a: [&crate::quant::TiledActivation; B] = std::array::from_fn(|i| &tiled[i]);
+            let mut arm_a = |probe: bool| -> f64 {
+                PER_BLOCK_EPI_PROBE.store(probe, Ordering::Relaxed);
+                let mut best = f64::INFINITY;
+                for _ in 0..5 {
+                    let start = std::time::Instant::now();
+                    let ok = try_q4k_matvec_tiled_range_a::<B>(
+                        &matrix, stride, 0, count, &act_a, &mut out,
+                    );
+                    assert!(ok, "W-1a band must accept this shape");
+                    std::hint::black_box(&out);
+                    best = best.min(start.elapsed().as_secs_f64());
+                }
+                best
+            };
+            let (mut real_a, mut probe_a) = (f64::INFINITY, f64::INFINITY);
+            for _ in 0..2 {
+                real_a = real_a.min(arm_a(false));
+                probe_a = probe_a.min(arm_a(true));
+            }
+            PER_BLOCK_EPI_PROBE.store(false, Ordering::Relaxed);
+            println!(
+                "  via W-1a (per-256): real {:>7.1} ms {:>6.1} GFLOPS | one-op {:>7.1} ms \
+                 {:>6.1} GFLOPS | {:.3}x",
+                real_a * 1e3,
+                gflops(real_a),
+                probe_a * 1e3,
+                gflops(probe_a),
+                real_a / probe_a,
+            );
         }
     }
 
@@ -9678,6 +9875,45 @@ mod quantize_tests {
             x.extend(group);
         }
         x
+    }
+
+    #[test]
+    fn quantize_tiled_blocks_gives_exactly_what_the_scalar_definition_gives() {
+        if !available() {
+            return;
+        }
+        for seed in 1..=40_u32 {
+            // 256 values: `adversarial` builds 32 at a time, and the block's maximum spans all
+            // eight of them — which is the case whose code the vector path computes.
+            let x = adversarial(8, seed);
+            let blocks = x.len() / 256;
+            let (mut q, mut scale) = (vec![0_i8; blocks * 256], vec![0.0_f32; blocks]);
+            assert!(quantize_tiled_blocks(&x, &mut q, &mut scale));
+            for (block, chunk) in x.as_chunks::<256>().0.iter().enumerate() {
+                let mut expected = [0_i8; 256];
+                let want = crate::quant::TiledActivation::quantize_block(chunk, &mut expected);
+                if scale[block].is_nan() {
+                    // The sentinel: a NaN/infinite value or a subnormal scale, which the caller
+                    // hands to the scalar definition. Nothing is claimed about the codes here.
+                    assert!(
+                        chunk.iter().any(|value| !value.is_finite())
+                            || (want.is_finite() && want < f32::MIN_POSITIVE),
+                        "seed {seed} block {block}: sentinel for an ordinary block"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    &q[block * 256..block * 256 + 256],
+                    &expected,
+                    "seed {seed} block {block}"
+                );
+                assert_eq!(
+                    scale[block].to_bits(),
+                    want.to_bits(),
+                    "seed {seed} block {block} scale"
+                );
+            }
+        }
     }
 
     #[test]
