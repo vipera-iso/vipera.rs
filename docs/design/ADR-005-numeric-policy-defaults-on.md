@@ -4,7 +4,8 @@ Status: **Partly superseded, 2026-11-25.** The paired end-to-end measurement (§
 defaults are regressions on the reference machine: `VIPERA_Q4K8` at 0.49x decode (it repacks inside
 every call) and `VIPERA_TILED_A` at 0.58x prefill. Both went back to **opt-in**; `VIPERA_ATTN_GEMM` was
 opt-in anyway (§3). The original decision is kept below as a historical record.
-Date: 2026-11-25 · Supersedes: ADR-006 (partly). ADR-004 still holds (keep it opt-in).
+Date: 2026-11-25 · Supersedes: ADR-006 (partly). ADR-004 held on this date; it was reversed on
+2026-11-28, when the chunk-invariance blocker in §3 was fixed and the tile became the default.
 
 ## 1. Context
 
@@ -24,7 +25,8 @@ re-measure them.
 
 - Two switches **on by default**: `VIPERA_TILED_A`, `VIPERA_Q4K8`. `=0`, `false`, `off` or `no` turns
   each off (`tiled::env_default_on`).
-- `VIPERA_ATTN_GEMM` **stays opt-in** (ADR-004 still holds): see §3, the gate stopped it.
+- `VIPERA_ATTN_GEMM` **stays opt-in** (ADR-004 held then): see §3, the gate stopped it. (Reversed
+  2026-11-28 — the blocker in §3 was fixed, not waived: see ADR-004's status line.)
 - ADR-006 §5's reopening condition ("ADR-005 decides per-256 for the activation path") is satisfied by
   this decision.
 - Two changes ship with it that do not change the arithmetic of the shipping path:

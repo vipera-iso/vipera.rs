@@ -3995,26 +3995,29 @@ const KV_TILE: usize = 64;
 /// query tile, the scores of all `Q_TILE` queries out of one GEMM per head, and the value fold out
 /// of a second one.
 ///
-/// **Off unless `VIPERA_ATTN_GEMM` or `VIPERA_ATTN_QBLOCK` is set to `1`, `true`, `on` or `yes`.**
+/// **On by default since 2026-11-28; either `VIPERA_ATTN_GEMM` or `VIPERA_ATTN_QBLOCK` set to `0`,
+/// `false`, `off` or `no` restores the per-entry path.**
 /// The per-row version of this kernel measured 7.7% off attention and nothing off a chunk; the
 /// tile GEMM is what makes the sharing pay. On the i5-11300H with a 3.7k-token prompt, five
 /// interleaved pairs: attention 6637 -> 3464 ms (-48%) and a chunk set 25479 -> 22170 ms (-13%);
 /// at 1.5k, attention 1455 -> 695 ms (-52%) and the chunk set -6.7%. That is the shape of a cost
 /// that grows with depth, which is why it shows up at long prompts and not at short ones.
 ///
-/// Off by default because it regroups the softmax sums and the GEMM reorders them further: within
-/// rounding (~1e-7) of the per-entry kernel on the test shapes, not bit-identical, and on a real
-/// model that is enough to flip a greedy token (the 40-token probe reads `1000 times` on the
-/// per-entry path and `100 times,` on this one). Same policy as the position-chunked kernel and
-/// `VIPERA_ATTN_GQA_SHARE`: the bit-exact path stays the default until the owner says otherwise.
+/// The blocker was correctness, not speed: the shared kernel used to be entered only at
+/// `entries.div_ceil(QBLOCK) > 1`, so a position's logits depended on how many tokens shared its
+/// chunk, `logits_each_matches_single_passes` failed at position 1, and speculative decode and the
+/// prefix cache both need a position to be bit-stable across chunkings (ADR-005, 2026-11-25). Single
+/// entries now take the tile and the fold is padded to 16, so the reduction order no longer depends
+/// on chunk size and that test passes with the switch on (ledger, "q-block single-entry —
+/// 2026-11-28"). At ~4k tokens the tile takes attention from 22-23% of a chunk to 16% and the chunk
+/// from ~641 to ~622 ms (ledger, "q-block default on — 2026-11-28").
 ///
-/// ADR-005 tried to flip this default and the gate stopped it: the shared kernel is entered only at
-/// `entries.div_ceil(QBLOCK) > 1`, so a position's logits depend on how many tokens share its chunk,
-/// and `logits_each_matches_single_passes` fails at position 1 (measured 2026-11-25, `=0` passes,
-/// default fails; re-measured on the 11:40 revision of the patch, which re-flipped the default and
-/// left the test untouched: still fails). Speculative decode verifies a draft in one batch and the
-/// prefix cache assumes a position is bit-stable across chunkings; both need that invariant. It stays
-/// opt-in until the tile kernel and the per-entry kernel share one reduction order.
+/// The arithmetic caveat stands: it regroups the softmax sums and the GEMM reorders them further,
+/// within rounding (~1e-7) of the per-entry kernel on the test shapes, not bit-identical, and on a
+/// real model that is enough to flip a greedy token (the 40-token probe reads `1000 times` on the
+/// per-entry path and `100 times,` on this one). ADR-004 measured +0.086% NLL over five texts for
+/// that regrouping; the default accepts that price, and the switch is the way back to the
+/// bit-stable path.
 fn attention_qblock_enabled() -> bool {
     match ATTENTION_QBLOCK_PIN.load(std::sync::atomic::Ordering::Relaxed) {
         1 => return true,
@@ -4023,29 +4026,119 @@ fn attention_qblock_enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        ["VIPERA_ATTN_GEMM", "VIPERA_ATTN_QBLOCK"]
-            .iter()
-            .any(|name| {
-                std::env::var(name).is_ok_and(|value| {
-                    matches!(
-                        value.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "on" | "yes"
-                    )
-                })
+        // Default on since 2026-11-28: the q-block kernel is now chunk-invariant (single entries
+        // use it too, fold padded to 16), so the reduction order no longer depends on chunk size.
+        // Either switch can still turn it off (0/false/off/no) for the per-entry path.
+        let parse = |name: &str| -> Option<bool> {
+            std::env::var(name).ok().map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
             })
+        };
+        let gemm = parse("VIPERA_ATTN_GEMM");
+        let qblock = parse("VIPERA_ATTN_QBLOCK");
+        match (gemm, qblock) {
+            (Some(false), _) | (_, Some(false)) => false,
+            (Some(true), _) | (_, Some(true)) => true,
+            (None, None) => true,
+        }
     })
 }
 
-/// Whether every entry of a chunk reads the same KV blocks, which is what lets one traversal serve
-/// all of them.
-fn one_kv_for_all(kv: &[KvRead<'_>]) -> bool {
-    kv.iter().all(|view| {
-        std::ptr::eq(view.storage, kv[0].storage)
-            && std::ptr::eq(view.table, kv[0].table)
-            && view.tokens_per_block == kv[0].tokens_per_block
-            && view.bytes_per_token == kv[0].bytes_per_token
-            && view.layout == kv[0].layout
-    })
+/// Whether two entries read the same KV view, which is what lets one traversal serve both of them.
+fn same_kv(a: &KvRead<'_>, b: &KvRead<'_>) -> bool {
+    std::ptr::eq(a.storage, b.storage)
+        && std::ptr::eq(a.table, b.table)
+        && a.tokens_per_block == b.tokens_per_block
+        && a.bytes_per_token == b.bytes_per_token
+        && a.layout == b.layout
+}
+
+/// Send every run of entries that share one KV view and consecutive positions through the tile
+/// kernel.
+///
+/// A prompt chunk is one such run. A batched step is not — each sequence has its own block table and
+/// its own length — so it becomes one run per sequence and every run still takes the tile. That is
+/// the point: a position's logits may not depend on how many sequences share the pass, and deciding
+/// the kernel once for the whole pass is what made a batch disagree with the same sequence run alone
+/// (`a_batched_step_matches_every_sequence_run_alone`, 7.995487 batched against 8.098078 alone — the
+/// grouping of the softmax sums, not rounding).
+///
+/// Runs are handed out `max_threads` at a time, which is the entry split the per-entry path had, so a
+/// long-context batch keeps its parallelism.
+fn attend_runs(
+    q: &[f32],
+    kv: &[KvRead<'_>],
+    positions: &[usize],
+    layer: usize,
+    shape: AttnShape,
+    out: &mut [f32],
+) -> Result<(), ViperaError> {
+    let entries = positions.len();
+    let query = shape.heads * shape.head_dim;
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(1);
+    let mut first = 0;
+    while first < entries {
+        let mut end = first + 1;
+        while end < entries
+            && same_kv(&kv[end], &kv[first])
+            && positions[end] == positions[end - 1] + 1
+        {
+            end += 1;
+        }
+        runs.push((first, end));
+        first = end;
+    }
+    if runs.len() == 1 {
+        let workers = quant::max_threads().min(entries.div_ceil(QBLOCK)).max(1);
+        return attend_rows_shared(q, kv, positions, layer, shape, out, workers);
+    }
+    let cap = quant::max_threads().max(1);
+    let mut target = out;
+    let mut done = 0;
+    while done < runs.len() {
+        let stop = (done + cap).min(runs.len());
+        let rows: usize = runs[done..stop]
+            .iter()
+            .map(|&(start, end)| end - start)
+            .sum();
+        let (slice, rest) = target.split_at_mut(rows * query);
+        target = rest;
+        let mut cursor = slice;
+        let mut jobs = Vec::with_capacity(stop - done);
+        for &(start, end) in &runs[done..stop] {
+            let (slot, tail) = cursor.split_at_mut((end - start) * query);
+            cursor = tail;
+            jobs.push((start, end, slot));
+        }
+        let results: Vec<Result<(), ViperaError>> = thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .into_iter()
+                .map(|(start, end, slot)| {
+                    scope.spawn(move || {
+                        attend_rows_shared(
+                            &q[start * query..end * query],
+                            &kv[start..end],
+                            &positions[start..end],
+                            layer,
+                            shape,
+                            slot,
+                            1,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("an attention worker panicked"))
+                .collect()
+        });
+        results.into_iter().collect::<Result<(), ViperaError>>()?;
+        done = stop;
+    }
+    Ok(())
 }
 
 /// A block of a prompt chunk's attention, folded in one traversal of the history.
@@ -4169,6 +4262,17 @@ fn attend_rows_shared(
                         // so no later range of the walk is visible either.
                         break;
                     }
+                    // Both GEMMs run at a padded fold. `gemm` picks its kernel by shape (`n >= 16
+                    // && k >= 4` on AVX-512, the triple loop otherwise), and `fold` is the
+                    // neighbours' longest visible run, so an unpadded one lets a row's reduction
+                    // order depend on how many tokens share its pass — the chunk dependence that
+                    // kept this kernel opt-in (ADR-005). Padding to 16 takes one path always, and
+                    // the padding is exact: the weights there are zero, and a zero term adds
+                    // nothing whatever the grouping.
+                    let fold_pad = fold.next_multiple_of(16);
+                    // The padded key columns are never decoded this tile, so they read as zero
+                    // rather than as the previous tile's K rows.
+                    keys_f32[..head_dim * fold_pad].fill(0.0);
                     for row in 0..fold {
                         let base = key_bases[row] + kv_head * head_bytes;
                         let value = kv[0].value_row(order, key_bases[row], layer_bytes)
@@ -4178,7 +4282,7 @@ fn attend_rows_shared(
                                 crate::simd::f16_row_to_f32_strided(
                                     &storage[base..][..head_bytes],
                                     &mut keys_f32[row..],
-                                    fold,
+                                    fold_pad,
                                 );
                                 crate::simd::f16_row_to_f32(
                                     &storage[value..][..head_bytes],
@@ -4194,7 +4298,7 @@ fn attend_rows_shared(
                                     &mut head_row,
                                 );
                                 for (dim, value) in head_row.iter().enumerate() {
-                                    keys_f32[row + dim * fold] = *value;
+                                    keys_f32[row + dim * fold_pad] = *value;
                                 }
                                 crate::compress::decode_q8_0(
                                     &storage[value..][..head_bytes],
@@ -4206,24 +4310,30 @@ fn attend_rows_shared(
                     for head in head_first..head_last {
                         // The GEMM accumulates into its output, and the previous head's weights are
                         // still in the tile.
-                        scores[..width * fold].fill(0.0);
+                        scores[..width * fold_pad].fill(0.0);
                         crate::simd::gemm(
                             width,
                             head_dim,
-                            fold,
+                            fold_pad,
                             &q[(first + tile) * query + head * head_dim..],
                             query,
-                            &keys_f32[..head_dim * fold],
-                            &mut scores[..width * fold],
-                            fold,
+                            &keys_f32[..head_dim * fold_pad],
+                            &mut scores[..width * fold_pad],
+                            fold_pad,
                         );
                         // TriAttention (arXiv 2611.07256): when every visible score in this tile
                         // sits below the threshold, the tile contributes ~nothing to the
                         // attention output — skip the softmax update and the value fold.
                         if triattention_enabled() {
-                            let tile_max = scores[..width * fold]
-                                .iter()
-                                .copied()
+                            // The first `fold` scores of each row are the tile's real ones; the
+                            // padding past them is zero and would erase every skip.
+                            let tile_max = (0..width)
+                                .map(|row| {
+                                    scores[row * fold_pad..][..fold]
+                                        .iter()
+                                        .copied()
+                                        .fold(f32::NEG_INFINITY, f32::max)
+                                })
                                 .fold(f32::NEG_INFINITY, f32::max);
                             if tile_max < triattention_threshold() {
                                 continue;
@@ -4235,7 +4345,7 @@ fn attend_rows_shared(
                             // tile is a prefix of what it may see, so the visible rows are a slice.
                             let seen = positions[first + tile + row];
                             let visible = keys.min(seen.saturating_sub(start));
-                            let weights = &mut scores[row * fold..][..fold];
+                            let weights = &mut scores[row * fold_pad..][..fold_pad];
                             for weight in &mut weights[visible..] {
                                 *weight = 0.0;
                             }
@@ -4266,11 +4376,11 @@ fn attend_rows_shared(
                         // zero, so folding the masked region adds nothing.
                         crate::simd::gemm(
                             width,
-                            fold,
+                            fold_pad,
                             head_dim,
-                            &scores[..width * fold],
-                            fold,
-                            &values_f32[..fold * head_dim],
+                            &scores[..width * fold_pad],
+                            fold_pad,
+                            &values_f32[..fold_pad * head_dim],
                             &mut o[tile * query + head * head_dim..],
                             query,
                         );
@@ -4450,18 +4560,21 @@ fn attend_entries(
     // A prompt chunk asks the same history once per token, with consecutive positions and one KV
     // view between them. One walk of the history over a block of queries reads every K/V row
     // `QBLOCK` times fewer; the rows are then the traffic of the pass rather than its arithmetic.
-    if entries > 1
-        && (kv[0].layout == KvLayout::F16
-            || (kv[0].layout == KvLayout::Q8_0 && shape.head_dim.is_multiple_of(32)))
-        && one_kv_for_all(kv)
+    // With the switch on, this kernel takes every pass, including a lone entry: a row's walk does
+    // not change with the tile it lands in (its masked neighbours are skipped before any
+    // arithmetic, and its own `history` is the only loop bound that reaches it), so the kernel is
+    // what makes a position's logits independent of how many tokens share the pass. Deciding by
+    // `entries` instead is what made it opt-in: a chunk of eight positions and eight lone passes
+    // disagreed at position 1 (ADR-005). A pass whose entries read different KV views — a batched
+    // step of independent sequences — is split into one run per sequence, so it takes the tile too
+    // instead of falling through to the per-entry kernel and disagreeing with a lone step.
+    if (kv[0].layout == KvLayout::F16
+        || (kv[0].layout == KvLayout::Q8_0 && shape.head_dim.is_multiple_of(32)))
         && !quant::exact_dot_requested()
         && attention_window().is_none()
         && attention_qblock_enabled()
     {
-        let workers = quant::max_threads().min(entries.div_ceil(QBLOCK));
-        if workers > 1 {
-            return attend_rows_shared(q, kv, positions, layer, shape, out, workers);
-        }
+        return attend_runs(q, kv, positions, layer, shape, out);
     }
     // Prefill-sparse (DisSparse, arXiv 2611.28522): select the top-`N` rows per entry and attend
     // over them only. Off by default.

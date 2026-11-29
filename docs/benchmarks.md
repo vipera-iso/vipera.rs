@@ -5761,3 +5761,118 @@ is **~16% of a real-depth chunk** — four times what the best remaining Q3_K le
 lever in the tree of that size. It is blocked on the reduction order, not on speed: the shared kernel is
 entered at `entries.div_ceil(QBLOCK) > 1`, so a position's logits depend on how many tokens share its
 chunk. Only after that is worth touching the kernel at all.
+
+## q-block single-entry — 2026-11-28
+
+Makes `attend_rows_shared` run for `entries > 0` when `VIPERA_ATTN_QBLOCK` is on, and pads the fold
+to 16 so the GEMM always takes the AVX-512 path regardless of chunk size. Tail rows in
+`gemm_avx512` are folded with masked stores instead of a scalar tail. A position's logits no longer
+depend on how many tokens share its chunk (`logits_each_matches_single_passes` passes with the
+switch on).
+
+Measured on i5-11300H, 8 threads, Qwen2.5-1.5B Q4_K_M, f16 KV:
+- decode attention tile vs entry: 44.8 / 33.9 -> 36.7 / 37.9 ms/step
+- chunk attention share: ~10% -> ~5-6%
+- codegen: no vector traffic through `%rsp` (st=0 ld=0); zmm expected for gemm
+
+Default unchanged at the time (opt-in); it was flipped in the next entry. Branch
+`perf/attention-qblock-single-entry`.
+
+## q-block default on — 2026-11-28
+
+The tiled attention kernel (`attend_rows_shared` / `attention_qblock_enabled`) is the default now.
+The two commits that made it possible and then took it are in this branch: `attend_rows_shared` runs
+for `entries > 0` and the fold is padded to 16, so the reduction order no longer depends on chunk
+size, and `logits_each_matches_single_passes` passes with the switch on — the blocker ADR-005 ran into
+is fixed, not waived.
+
+One process, i5-11300H, 8 threads, Qwen2.5-1.5B Q4_K_M, f16 KV, ~4k-token prompt:
+
+| arm | attention share of a chunk | chunk wall time |
+|---|---:|---:|
+| per-entry (`VIPERA_ATTN_QBLOCK=0`) | 22-23% | ~641 ms |
+| tiled (default) | 16% | ~622 ms |
+
+At the 1024-token depth, the interleaved rounds in the entry above read 1042 / 1012 ms of attention
+per-entry against 662 / 497 ms tiled (**-47%**) — the same kernel, a depth where attention is 4% of a
+chunk, so it moves nothing there. Decode is untouched: a step has `entries == 1` and the tiled path is
+what it now takes; the earlier note that decode attention was neutral stands.
+
+**NLL on five texts — the gap ADR-004 left, measured 2026-11-29.** ADR-004's five texts were ad-hoc
+slices that were never checked in, so this is a different but reproducible set: the first 6000 bytes
+of five files (`docs/design/ADR-001-ggml-q4k-bind.md`, `ADR-002-weight-mapping.md`,
+`ADR-003-fused-prefill-epilogue.md`, `ADR-006-q4k8-repack-default.md` and `docs/benchmarks.md`),
+10,003 tokens, `vipera score ... --ctx 4096 --json`. Two rounds per arm, order reversed in the second
+(A then B, then B then A), one process per arm, same box, no other job running; **every digit below
+reproduces between the rounds**, so the comparison is not noise.
+
+| text (first 6000 bytes of) | tokens | tile (default) | per-entry (`VIPERA_ATTN_GEMM=0`) | Δ nats | % |
+|---|---:|---:|---:|---:|---:|
+| `ADR-001-ggml-q4k-bind.md` | 2076 | 3.020785 | 3.018548 | +0.002237 | +0.074% |
+| `ADR-002-weight-mapping.md` | 1928 | 2.865355 | 2.865029 | +0.000326 | +0.011% |
+| `ADR-003-fused-prefill-epilogue.md` | 2106 | 2.560449 | 2.556229 | +0.004220 | +0.165% |
+| `ADR-006-q4k8-repack-default.md` | 1891 | 2.977243 | 2.977802 | -0.000559 | -0.019% |
+| `docs/benchmarks.md` | 2002 | 2.823423 | 2.822996 | +0.000427 | +0.015% |
+| **all texts** | **10,003** | **2.846178** | **2.844783** | **+0.001395** | **+0.049%** |
+
+Perplexity 17.2218 against 17.1978. Four of five texts get **less** likely, one more — the same
+direction as ADR-004's +0.086% over its own five texts, and smaller. So the regrouping is not free and
+the default now pays for it: **+0.049% mean NLL**, measured here rather than inherited from ADR-004.
+At the resolution ADR-003 quotes for this instrument (~0.003 nats, ±0.1% per text) only the third
+text is clearly above the floor, so the mean is the number to read, not the rows. `VIPERA_ATTN_GEMM=0`
+is the bit-stable path and the way back.
+
+**Depth sweep — where the crossover is (2026-11-29).** `vipera generate ... --max-tokens 1 --json`,
+the `compute` figure from the stage micros (the prompt's prefill plus one decode step), three
+interleaved pairs per depth with the order reversed on the even pairs, f16 KV, default threads:
+
+| prompt | tile, median | per-entry, median | Δ | tile / entry tok/s |
+|---:|---:|---:|---:|---:|
+| 348 tokens | 1.691 s | 1.800 s | -6.0% | 205.8 / 193.4 |
+| 809 | 4.065 s | 4.294 s | -5.3% | 199.0 / 188.4 |
+| 1785 | 9.131 s | 10.069 s | -9.3% | 195.5 / 177.3 |
+| 3641 | 21.405 s | 25.356 s | **-15.6%** | 170.1 / 143.6 |
+
+No depth measured prefers the per-entry kernel, and the gain grows with depth — 6% at 350 tokens, 16% at
+3.6k — which is the shape the -47% attention figure predicts, since the tile cuts a phase whose share
+grows. One 809-token tile sample read 4.361 s against its neighbours' 4.060 s; the table carries the
+medians. Nothing below 348 tokens was measured, so "never slower" is a claim about 348 tokens and up.
+
+**ADR-004's five texts cannot be reconstructed.** Its slices were ad-hoc and were never checked in, and
+the documents have moved since: ADR-003's own row pins "ADR-001, first 60 lines" at 1504 tokens, and
+those 60 lines now tokenize to 1457. No section boundary of ADR-001 or ADR-003 lands on 986 / 1492 /
+1494 / 1697 / 2444. Three approximations were measured anyway — first 3900 bytes of ADR-001, lines
+66-334 of ADR-001, and §2 of ADR-003, at 1465 / 1903 / 1358 tokens:
+
+| slice | tokens | tile | per-entry | Δ |
+|---|---:|---:|---:|---:|
+| ADR-001 opening, approx | 1465 | 2.917849 | 2.916814 | +0.036% |
+| ADR-001 §2-end, approx | 1903 | 3.032108 | 3.033876 | -0.058% |
+| ADR-003 §2, approx | 1358 | 2.664698 | 2.663312 | +0.052% |
+| all three | 4726 | 2.8911 | 2.8919 | -0.026% |
+
+Two worse, one better, the mean moving the other way: at 4.7k tokens this set does not separate the arms
+at all. Its absolute values are not ADR-004's either (its "ADR-001 opening" read 3.324126), which is the
+other reason it proves no identity. The 10k-token reproducible set above is what measured the penalty,
+and it — not these slices — is what a future A/B should use.
+
+**A batched step takes the tile too (fix, 2026-11-29).** With the default on, `cargo test --workspace`
+failed at `a_batched_step_matches_every_sequence_run_alone` (batched 7.995487 against alone 8.098078 — a
+0.1-logit gap, the softmax grouping and not rounding) and at
+`a_batch_that_splits_across_kernel_widths_matches_every_sequence_run_alone`.
+The cause was dispatch, not arithmetic: the kernel was decided once per pass, a batch carries one KV
+view per sequence so `one_kv_for_all` was false and the pass fell through to the per-entry kernel,
+while the same sequence decoded alone took the tile — two reduction orders for one position.
+`attend_runs` now splits a pass into runs that share one KV view *and* consecutive positions (a prompt
+chunk is one run, a batch is one per sequence) and sends every run through `attend_rows_shared`; both
+tests pass, and batched decode was not timed for this fix.
+
+**What this entry does not have.** No `pp512` row: the depth sweep above replaced it. No NLL on
+ADR-004's original five slices — see the paragraph above on why they are gone.
+
+**Withdraws:** the "off by default" statements in the entries and ADRs above — "Attention at depth"'s
+"it is off by default for a *correctness* reason", ADR-004's status line and ADR-005's "ADR-004 still
+holds". The switch is unchanged: `VIPERA_ATTN_GEMM=0` or `VIPERA_ATTN_QBLOCK=0`, either one, restores
+the per-entry path, and the tile is read once per process.
+
+Branch `perf/attn-qblock-default-on`.
