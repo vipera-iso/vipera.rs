@@ -142,9 +142,10 @@ pub fn pin_q3k_quad(value: Option<bool>) {
 ///
 /// W-1a changes the activation's arithmetic — the band reads one scale per 256-value block
 /// instead of the per-32 scales of `QuantizedX` — so the engine's numbers move: NLL +0.3..0.7% on
-/// every text measured (`docs/benchmarks.md`, W-1). The 2026-11-25 re-measurement found the switch
-/// 1.7x **slower** at prefill (pp128 122.9 vs 213.2 tok/s), so it stays opt-in: `VIPERA_TILED_A=1`
-/// turns it on.
+/// every text measured (`docs/benchmarks.md`, W-1). It stays opt-in until that policy call is made,
+/// not for speed: the 1.7x prefill regression the 2026-11-25 re-measurement found was the activation
+/// being re-quantized once per worker call, and 2026-11-29 it builds once per activation and
+/// vectorizes (`+2.7%` chunk, median of three pairs). `VIPERA_TILED_A=1` turns it on.
 pub(crate) fn tiled_a_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| env_truthy("VIPERA_TILED_A"))

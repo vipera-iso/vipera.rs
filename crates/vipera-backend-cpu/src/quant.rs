@@ -180,6 +180,26 @@ fn quantizes(ty: GgmlType) -> bool {
     quantizes_for(ty, q4k_f32_activations_requested(), exact_dot_requested())
 }
 
+/// Whether the W-1a per-256 form is worth building for this product: only a Q4_K product can read
+/// it, so a Q6_K/Q5_K/Q3_K activation must not pay for one.
+#[cfg(test)]
+fn tiled_a_wanted(ty: GgmlType) -> bool {
+    ty == GgmlType::Q4K && quantizes(ty) && crate::tiled::tiled_a_enabled()
+}
+
+/// Whether this product dispatches to the W-1a band — the same conditions `fill_rows_batch` checks
+/// before it hands rows to the tiled kernels, evaluated once so the activation builds only the form
+/// the product reads.
+fn tiled_band_serves(ty: GgmlType, batch: usize) -> bool {
+    ty == GgmlType::Q4K
+        && quantizes(ty)
+        && crate::tiled::tiled_a_enabled()
+        && crate::tiled::tiled_enabled()
+        && (crate::tiled::TILE_MIN_BATCH..=128).contains(&batch)
+        && !exact_dot_requested()
+        && crate::simd::vnni512_available()
+}
+
 /// [`quantizes`] with the switches passed in, so the mapping is testable without touching the
 /// process environment (each switch is cached in a `OnceLock`).
 fn quantizes_for(ty: GgmlType, q4k_f32: bool, exact: bool) -> bool {
@@ -293,70 +313,98 @@ impl QuantizedX {
 /// `dpbusd` has always multiplied; only their scale and granularity changed, so the band itself
 /// is unchanged — W-1a is a numerics change (hence the default-off switch), not a speed one.
 ///
-/// Built per product by [`TiledActivation::new`]; consumed by
+/// Built once per activation by [`TiledActivation::new`] and cached in [`OwnedActivation`] next to
+/// the per-32 [`QuantizedX`], because rebuilding it inside the kernel called it once per worker
+/// slice (4,032 times for one 128-token chunk) and made prefill 1.75x slower; consumed by
 /// [`crate::simd::q4k_matvec_tiled_range_a`].
 pub(crate) struct TiledActivation {
-    /// Per entry: the activation's codes, `blocks * 256` values in natural order.
-    q: Vec<Vec<i8>>,
-    /// Per entry: one scale per block.
-    scale: Vec<Vec<f32>>,
-    /// Per entry: `blocks * 16` sums — group `j` of block `b` is the raw `x` over
+    /// The activation's codes, `blocks * 256` values in natural order.
+    q: Vec<i8>,
+    /// One scale per 256-value block.
+    scale: Vec<f32>,
+    /// `blocks * 16` sums — group `j` of block `b` is the raw `x` over
     /// `[b * 256 + 16j, b * 256 + 16(j + 1))`.
-    bsums: Vec<Vec<f32>>,
+    bsums: Vec<f32>,
 }
 
 impl TiledActivation {
-    /// Quantize every entry of `x`: per block, `scale = max|x| / 127` and
+    /// Quantize one activation: per block, `scale = max|x| / 127` and
     /// `codes = round(x / scale)` (the `QuantizedX::quantize_group` definition with 256-value
     /// granularity), and the block's 16 `bsums` — `Σ raw x` over each 16-value group.
-    pub(crate) fn new<const B: usize>(x: [&[f32]; B]) -> Self {
-        let mut q = Vec::with_capacity(x.len());
-        let mut scale = Vec::with_capacity(x.len());
-        let mut bsums = Vec::with_capacity(x.len());
-        for values in x {
-            let mut codes = Vec::with_capacity(values.len());
-            let mut block_scales = Vec::with_capacity(values.len() / 256);
-            let mut sums = Vec::with_capacity(values.len() / 16);
-            for chunk in values.as_chunks::<256>().0 {
-                let largest = chunk
-                    .iter()
-                    .fold(0.0_f32, |acc, value| acc.max(value.abs()));
-                let block_scale = if largest == 0.0 { 0.0 } else { largest / 127.0 };
-                block_scales.push(block_scale);
-                for value in chunk {
-                    let code = if block_scale == 0.0 {
-                        0
-                    } else {
-                        (value / block_scale).round().clamp(-127.0, 127.0) as i8
-                    };
-                    codes.push(code);
+    ///
+    /// One activation, not a batch: the batched product borrows `[&TiledActivation; B]`, and this
+    /// is what makes the quantizer run once per activation per product instead of once per worker
+    /// slice (the same reason `QuantizedX` lives in `OwnedActivation`).
+    pub(crate) fn new(values: &[f32]) -> Self {
+        let blocks = values.len() / 256;
+        let mut codes = vec![0_i8; blocks * 256];
+        let mut block_scales = vec![0.0_f32; blocks];
+        let mut sums = vec![0.0_f32; blocks * 16];
+        // AVX2 gives exactly the codes and scales [`Self::quantize_block`] gives (the test
+        // `quantize_tiled_blocks_gives_exactly_what_the_scalar_definition_gives` holds it to that),
+        // and the block sums stay sequential in both: switching the order would change the bits.
+        let vectorized = crate::simd::quantize_tiled_blocks(values, &mut codes, &mut block_scales);
+        for (block, chunk) in values.as_chunks::<256>().0.iter().enumerate() {
+            let out = &mut codes[block * 256..(block + 1) * 256];
+            if vectorized {
+                let scale = block_scales[block];
+                if scale == 0.0 {
+                    out.fill(0);
+                } else if !(scale.is_finite() && scale >= f32::MIN_POSITIVE)
+                    || chunk
+                        .iter()
+                        .any(|value| value.is_nan() || value.is_infinite())
+                {
+                    // The rare block: the vector path writes codes only for the ordinary case.
+                    block_scales[block] = Self::quantize_block(chunk, out.try_into().expect("256"));
                 }
-                for group in 0..16 {
-                    let sum: f32 = chunk[group * 16..(group + 1) * 16].iter().sum();
-                    sums.push(sum);
-                }
+            } else {
+                block_scales[block] = Self::quantize_block(chunk, out.try_into().expect("256"));
             }
-            q.push(codes);
-            scale.push(block_scales);
-            bsums.push(sums);
+            for group in 0..16 {
+                sums[block * 16 + group] = chunk[group * 16..(group + 1) * 16].iter().sum();
+            }
         }
-        Self { q, scale, bsums }
+        Self {
+            q: codes,
+            scale: block_scales,
+            bsums: sums,
+        }
     }
 
-    /// The entry's codes, `blocks * 256` values in natural order.
-    pub(crate) fn q(&self, entry: usize) -> &[i8] {
-        &self.q[entry]
+    /// Quantize one 256-value block into `out` and return its scale (0 for an all-zero block).
+    ///
+    /// The definition [`crate::simd::quantize_tiled_blocks`] is tested against, and the path it
+    /// falls back to for a block holding a NaN, an infinity or a subnormal scale.
+    pub(crate) fn quantize_block(chunk: &[f32; 256], out: &mut [i8; 256]) -> f32 {
+        let largest = chunk
+            .iter()
+            .fold(0.0_f32, |acc, value| acc.max(value.abs()));
+        if largest == 0.0 {
+            out.fill(0);
+            return 0.0;
+        }
+        let block_scale = largest / 127.0;
+        for (slot, value) in out.iter_mut().zip(chunk) {
+            *slot = (value / block_scale).round().clamp(-127.0, 127.0) as i8;
+        }
+        block_scale
     }
 
-    /// The entry's per-block scales, one per 256 values.
-    pub(crate) fn scale(&self, entry: usize) -> &[f32] {
-        &self.scale[entry]
+    /// The codes, `blocks * 256` values in natural order.
+    pub(crate) fn q(&self) -> &[i8] {
+        &self.q
     }
 
-    /// The entry's per-block sums: `bsums[entry][block * 16 + group]` — the raw `x` over the
-    /// group's 16 values, the exact `f32` values the band's minimum term reads.
-    pub(crate) fn bsums(&self, entry: usize) -> &[f32] {
-        &self.bsums[entry]
+    /// The per-block scales, one per 256 values.
+    pub(crate) fn scale(&self) -> &[f32] {
+        &self.scale
+    }
+
+    /// The per-block sums: `bsums[block * 16 + group]` — the raw `x` over the group's 16 values,
+    /// the exact `f32` values the band's minimum term reads.
+    pub(crate) fn bsums(&self) -> &[f32] {
+        &self.bsums
     }
 }
 
@@ -714,6 +762,9 @@ pub(crate) struct OwnedActivation {
     sums_off: usize,
     sums_len: usize,
     q: Option<QuantizedX>,
+    /// The W-1a per-256 activation (`VIPERA_TILED_A`); built once here, like `q`, so the band does
+    /// not re-quantize on every worker call.
+    tiled_a: Option<TiledActivation>,
 }
 
 impl OwnedActivation {
@@ -731,6 +782,7 @@ impl OwnedActivation {
             sums_off,
             sums_len: groups,
             q: quantizes(ty).then(|| QuantizedX::new(x)),
+            tiled_a: tiled_a_wanted(ty).then(|| TiledActivation::new(x)),
         }
     }
 
@@ -742,24 +794,36 @@ impl OwnedActivation {
     /// in this module: the buffer was just filled from the caller's activation, and a worker that
     /// already holds it can transform, sum and quantise without the caller running the transform
     /// pass on its own thread.
+    /// `tiled_band` says this product will be read by the W-1a band, which is the only consumer of
+    /// [`TiledActivation`]; then the per-32 form is not built, because no product of this batch can
+    /// read it and building both was 13% of a 128-token chunk (`docs/benchmarks.md`, 2026-11-29).
     pub(crate) fn from_buffer_fused(
         ty: GgmlType,
         mut buffer: Vec<f32>,
         values: usize,
         fusion: &Fusion,
         entry: usize,
+        tiled_band: bool,
     ) -> Self {
         buffer.truncate(values);
         fusion.apply(entry, &mut buffer);
-        let groups = values / 32;
-        let sums: Vec<f32> = x_sums_iter(&buffer).collect();
+        // The 32-value sums are the per-32 kernels' min term. The W-1a band reads its own 16-value
+        // sums instead, so a product that will be read by the band does not pay for both passes.
+        let sums: Vec<f32> = if tiled_band {
+            Vec::new()
+        } else {
+            x_sums_iter(&buffer).collect()
+        };
+        let sums_len = sums.len();
         buffer.extend_from_slice(&sums);
-        let q = quantizes(ty).then(|| QuantizedX::new(&buffer[..values]));
+        let q = (quantizes(ty) && !tiled_band).then(|| QuantizedX::new(&buffer[..values]));
+        let tiled_a = tiled_band.then(|| TiledActivation::new(&buffer[..values]));
         Self {
             x: buffer,
             sums_off: values,
-            sums_len: groups,
+            sums_len,
             q,
+            tiled_a,
         }
     }
 
@@ -776,6 +840,11 @@ impl OwnedActivation {
     /// `x` rounded to `i8`, when this activation was built for Q4_K.
     pub(crate) fn quantized(&self) -> Option<&QuantizedX> {
         self.q.as_ref()
+    }
+
+    /// The W-1a per-256 form, present when `VIPERA_TILED_A` is on and this is a Q4_K activation.
+    pub(crate) fn tiled_a(&self) -> Option<&TiledActivation> {
+        self.tiled_a.as_ref()
     }
 }
 
@@ -831,6 +900,8 @@ pub(crate) struct BatchActivation<'a, const B: usize> {
     sums: [&'a [f32]; B],
     /// Present only when every entry was quantized, which is the Q4_K case.
     q: Option<[&'a QuantizedX; B]>,
+    /// Present only when every entry has the W-1a per-256 form (`VIPERA_TILED_A` on, Q4_K).
+    tiled_a: Option<[&'a TiledActivation; B]>,
 }
 
 impl<'a, const B: usize> BatchActivation<'a, B> {
@@ -841,10 +912,16 @@ impl<'a, const B: usize> BatchActivation<'a, B> {
             .map(OwnedActivation::quantized)
             .collect::<Option<Vec<_>>>()
             .and_then(|every| every.try_into().ok());
+        let tiled_a = activations
+            .iter()
+            .map(OwnedActivation::tiled_a)
+            .collect::<Option<Vec<_>>>()
+            .and_then(|every| every.try_into().ok());
         Self {
             x: std::array::from_fn(|entry| activations[entry].x()),
             sums: std::array::from_fn(|entry| activations[entry].sums()),
             q,
+            tiled_a,
         }
     }
 
@@ -866,6 +943,11 @@ impl<'a, const B: usize> BatchActivation<'a, B> {
     /// The quantized activations, when every entry has one.
     pub(crate) fn quantized(&self) -> Option<&[&'a QuantizedX; B]> {
         self.q.as_ref()
+    }
+
+    /// The W-1a per-256 activations, when every entry has one.
+    pub(crate) fn tiled_a(&self) -> Option<&[&'a TiledActivation; B]> {
+        self.tiled_a.as_ref()
     }
 }
 
@@ -1238,15 +1320,16 @@ pub(crate) fn matvec_pooled_batch_q4k8<'d, const B: usize>(
                 std::sync::Arc::new(crate::simd::SharedTile::new(blocks, halves))
             }
         });
+    let tiled_band = tiled_band_serves(ty, B);
     let owned: std::sync::Arc<[OwnedActivation; B]> =
         if B >= PARALLEL_PREP_MIN_BATCH && threads > 1 && parallel_prep_enabled() {
-            pool.prepare(ty, activations, fusion, threads, tiled.clone())?
+            pool.prepare(ty, activations, fusion, threads, tiled.clone(), tiled_band)?
         } else {
             std::sync::Arc::new(std::array::from_fn(|entry| {
                 let x = activations[entry];
                 let mut buffer = Vec::with_capacity(x.len() + x.len() / 32);
                 buffer.extend_from_slice(x);
-                OwnedActivation::from_buffer_fused(ty, buffer, cols, fusion, entry)
+                OwnedActivation::from_buffer_fused(ty, buffer, cols, fusion, entry, tiled_band)
             }))
         };
     let result = pool.fill_batch(
@@ -1557,18 +1640,13 @@ pub(crate) fn fill_rows_batch<const B: usize>(
         && crate::simd::vnni512_available()
         && (crate::tiled::TILE_MIN_BATCH..=128).contains(&B)
     {
-        if ty == GgmlType::Q4K {
-            // W-1a: the band's activation is quantized per 256 values (`VIPERA_TILED_A`, default
-            // off — this changes the engine's numbers, so flipping the default is an ADR call).
-            let tiled_a = crate::tiled::tiled_a_enabled()
-                .then(|| crate::quant::TiledActivation::new(*activation.x()));
-            if let Some(tiled_a) = tiled_a
-                && crate::simd::try_q4k_matvec_tiled_range_a::<B>(
-                    data, stride, first_row, count, &tiled_a, out,
-                )
-            {
-                return;
-            }
+        if ty == GgmlType::Q4K
+            && let Some(tiled_a) = activation.tiled_a()
+            && crate::simd::try_q4k_matvec_tiled_range_a::<B>(
+                data, stride, first_row, count, tiled_a, out,
+            )
+        {
+            return;
         }
         if ty == GgmlType::Q4K
             && let Some(xs) = activation.quantized()
@@ -1897,6 +1975,7 @@ mod tests {
                     width,
                     &fusion,
                     entry,
+                    false,
                 );
                 let mut expected = x.clone();
                 match &fusion {
