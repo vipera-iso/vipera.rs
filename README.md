@@ -11,11 +11,11 @@ in the engine itself: the workspace's two dependencies sit outside it and are re
 quietly assumed — `rustls` for TLS in `vipera serve` (`EXC-002`), `cudarc` for the CUDA backend
 (`EXC-006`) — in [`CONSTRAINTS.md`](CONSTRAINTS.md).
 
-## Recent wins (all behind switches)
+## Recent wins
 
 | Direction | Mechanism | Switch | Numbers (see [`docs/benchmarks.md`](docs/benchmarks.md)) |
 |---|---|---|---|
-| H1 — tile-GEMM attention at depth (attention −15.5% chunk at ~3.7k) | Two AVX-512 GEMMs over a 32×64 tile instead of a dot per key | `VIPERA_ATTN_GEMM` | merged #65, ledger "H1: tile-GEMM attention path — 2026-11-24" |
+| H1 — tile-GEMM attention, **the default since 2026-11-28** (attention −47% at ~4k) | Two AVX-512 GEMMs over a 32×64 tile instead of a dot per key, and single entries take the tile too, so the reduction order is chunk-invariant | **on**; `VIPERA_ATTN_GEMM=0` or `VIPERA_ATTN_QBLOCK=0` restores the per-entry path | merged #65; attention 22–23% → 16% of a ~4k chunk, chunk ~641 → ~622 ms (ledger "q-block default on — 2026-11-28") |
 | H2 — RefineKV port (decode attention ≈ neutral on this machine) | Top-N per head in `attention_streaming_heads` | `VIPERA_KV_REFINEKV` | ledger "H2: RefineKV port — 2026-11-24", branch `perf/kv-refinekv` |
 | H3 — DisSparse port (prefill, neutral on this machine) | Top-N rows per query entry in `attend_rows_sparse` | `VIPERA_PREFILL_SPARSE` | ledger "H3: DisSparse port — 2026-11-24" |
 | H4 — TriAttention phase 1 (fused prefill skip, measurement pending) | Skip prefill tiles below threshold in `attend_rows_shared` | `VIPERA_TRIATTENTION` | ledger "H4: TriAttention phase-1 — 2026-11-24", branch `perf/attn-triattention` |
@@ -61,7 +61,7 @@ Against the hardware rather than another engine: the Q4_K and Q6_K kernels strea
 
 ### Repacking the weights, and what it is worth
 
-llama.cpp's prefill is measured here at 217–227 tok/s (512 tokens), against anengine that measured 172 in that session and 221 in the 2026-11-24 re-measurement, and ik_llama.cpp at 268.7 / 199.4
+llama.cpp's prefill is measured here at 217–227 tok/s (512 tokens), against an engine that measured 172 in that session and 221 in the 2026-11-24 re-measurement, and ik_llama.cpp at 268.7 / 199.4
 tok/s at 512 / 4096 tokens against 209.6 / 140.3.
 
 - **Ubatch is not it.** Running ik_llama.cpp at `-ub 128`, 256 and 512 moves it by 3–8%, not 15–20%.
@@ -147,6 +147,12 @@ curl -s localhost:8080/v1/chat/completions \
 - **AVX2 and VNNI quantized kernels** (Q4_K, Q6_K), selected at runtime and checked against the
   scalar reference. `vipera profile` prints the level the engine will use (`cpu_simd`: `avx512-vnni`,
   `vnni256`, `avx2`, `neon` or `scalar`), so a mixed fleet can see which host fell back.
+- **Tiled attention** (on by default since 2026-11-28; `VIPERA_ATTN_GEMM=0` or
+  `VIPERA_ATTN_QBLOCK=0` restores the per-entry path): a `32×64` tile serves a block of queries from
+  one decode of the K/V rows and both GEMMs, and single entries take the same path, so a position's
+  logits no longer depend on how many tokens share its chunk (`logits_each_matches_single_passes`).
+  At ~4k tokens that is −47% attention and ~3% of a chunk; it regroups the softmax sums, so it is
+  within rounding of the per-entry path but not bit-identical.
 - **8x8 repacked decode** (Q4_K, `VIPERA_Q4K8`, opt-in — `=1` turns it on): the decode row-kernel
   path packs 8 rows as the ggml `block_q4_Kx8` and dots with `vpdpbusd`. It changes the activation
   granularity. The weights are now repacked once at load time (2026-11-26), which removed the
@@ -256,6 +262,12 @@ docs/benchmarks/              the surveys the plan was written from
   Greedy output is identical across the levels on a short prompt (32 tokens), but
   a long prefill sums in a different order, so a token can differ at temperature 0; the same build
   on the same machine is deterministic. Ledger: `docs/benchmarks.md`, 2026-11-24.
+- **Tiled attention is not bit-identical**: the default path regroups the softmax sums, within
+  ~1e-7 of the per-entry kernel on the test shapes, and on a real model that is enough to flip a
+  greedy token (a 40-token probe reads `1000 times` on the per-entry path and `100 times,` on the
+  tiled one). ADR-004 measured **+0.086% NLL over five texts** for that regrouping; re-measured on a
+  reproducible five-text set when the default was flipped, it is **+0.049%** (4 of 5 texts worse,
+  ledger 2026-11-28). The default accepts that price; `VIPERA_ATTN_GEMM=0` is the bit-stable path.
 - **Activation precision**: Q4_K activations are multiplied as `i8` by default, so outputs agree
   with the `f32` path on the checked prompts but are not bit-identical to it; `VIPERA_Q4K_F32=1`
   runs Q4_K with `f32` activations, and its greedy continuation on the checked prompt is pinned by

@@ -3995,26 +3995,29 @@ const KV_TILE: usize = 64;
 /// query tile, the scores of all `Q_TILE` queries out of one GEMM per head, and the value fold out
 /// of a second one.
 ///
-/// **Off unless `VIPERA_ATTN_GEMM` or `VIPERA_ATTN_QBLOCK` is set to `1`, `true`, `on` or `yes`.**
+/// **On by default since 2026-11-28; either `VIPERA_ATTN_GEMM` or `VIPERA_ATTN_QBLOCK` set to `0`,
+/// `false`, `off` or `no` restores the per-entry path.**
 /// The per-row version of this kernel measured 7.7% off attention and nothing off a chunk; the
 /// tile GEMM is what makes the sharing pay. On the i5-11300H with a 3.7k-token prompt, five
 /// interleaved pairs: attention 6637 -> 3464 ms (-48%) and a chunk set 25479 -> 22170 ms (-13%);
 /// at 1.5k, attention 1455 -> 695 ms (-52%) and the chunk set -6.7%. That is the shape of a cost
 /// that grows with depth, which is why it shows up at long prompts and not at short ones.
 ///
-/// Off by default because it regroups the softmax sums and the GEMM reorders them further: within
-/// rounding (~1e-7) of the per-entry kernel on the test shapes, not bit-identical, and on a real
-/// model that is enough to flip a greedy token (the 40-token probe reads `1000 times` on the
-/// per-entry path and `100 times,` on this one). Same policy as the position-chunked kernel and
-/// `VIPERA_ATTN_GQA_SHARE`: the bit-exact path stays the default until the owner says otherwise.
+/// The blocker was correctness, not speed: the shared kernel used to be entered only at
+/// `entries.div_ceil(QBLOCK) > 1`, so a position's logits depended on how many tokens shared its
+/// chunk, `logits_each_matches_single_passes` failed at position 1, and speculative decode and the
+/// prefix cache both need a position to be bit-stable across chunkings (ADR-005, 2026-11-25). Single
+/// entries now take the tile and the fold is padded to 16, so the reduction order no longer depends
+/// on chunk size and that test passes with the switch on (ledger, "q-block single-entry —
+/// 2026-11-28"). At ~4k tokens the tile takes attention from 22-23% of a chunk to 16% and the chunk
+/// from ~641 to ~622 ms (ledger, "q-block default on — 2026-11-28").
 ///
-/// ADR-005 tried to flip this default and the gate stopped it: the shared kernel is entered only at
-/// `entries.div_ceil(QBLOCK) > 1`, so a position's logits depend on how many tokens share its chunk,
-/// and `logits_each_matches_single_passes` fails at position 1 (measured 2026-11-25, `=0` passes,
-/// default fails; re-measured on the 11:40 revision of the patch, which re-flipped the default and
-/// left the test untouched: still fails). Speculative decode verifies a draft in one batch and the
-/// prefix cache assumes a position is bit-stable across chunkings; both need that invariant. It stays
-/// opt-in until the tile kernel and the per-entry kernel share one reduction order.
+/// The arithmetic caveat stands: it regroups the softmax sums and the GEMM reorders them further,
+/// within rounding (~1e-7) of the per-entry kernel on the test shapes, not bit-identical, and on a
+/// real model that is enough to flip a greedy token (the 40-token probe reads `1000 times` on the
+/// per-entry path and `100 times,` on this one). ADR-004 measured +0.086% NLL over five texts for
+/// that regrouping; the default accepts that price, and the switch is the way back to the
+/// bit-stable path.
 fn attention_qblock_enabled() -> bool {
     match ATTENTION_QBLOCK_PIN.load(std::sync::atomic::Ordering::Relaxed) {
         1 => return true,

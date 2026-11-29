@@ -5775,4 +5775,61 @@ Measured on i5-11300H, 8 threads, Qwen2.5-1.5B Q4_K_M, f16 KV:
 - chunk attention share: ~10% -> ~5-6%
 - codegen: no vector traffic through `%rsp` (st=0 ld=0); zmm expected for gemm
 
-Default unchanged (opt-in). Branch `perf/attention-qblock-single-entry`.
+Default unchanged at the time (opt-in); it was flipped in the next entry. Branch
+`perf/attention-qblock-single-entry`.
+
+## q-block default on — 2026-11-28
+
+The tiled attention kernel (`attend_rows_shared` / `attention_qblock_enabled`) is the default now.
+The two commits that made it possible and then took it are in this branch: `attend_rows_shared` runs
+for `entries > 0` and the fold is padded to 16, so the reduction order no longer depends on chunk
+size, and `logits_each_matches_single_passes` passes with the switch on — the blocker ADR-005 ran into
+is fixed, not waived.
+
+One process, i5-11300H, 8 threads, Qwen2.5-1.5B Q4_K_M, f16 KV, ~4k-token prompt:
+
+| arm | attention share of a chunk | chunk wall time |
+|---|---:|---:|
+| per-entry (`VIPERA_ATTN_QBLOCK=0`) | 22-23% | ~641 ms |
+| tiled (default) | 16% | ~622 ms |
+
+At the 1024-token depth, the interleaved rounds in the entry above read 1042 / 1012 ms of attention
+per-entry against 662 / 497 ms tiled (**-47%**) — the same kernel, a depth where attention is 4% of a
+chunk, so it moves nothing there. Decode is untouched: a step has `entries == 1` and the tiled path is
+what it now takes; the earlier note that decode attention was neutral stands.
+
+**NLL on five texts — the gap ADR-004 left, measured 2026-11-29.** ADR-004's five texts were ad-hoc
+slices that were never checked in, so this is a different but reproducible set: the first 6000 bytes
+of five files (`docs/design/ADR-001-ggml-q4k-bind.md`, `ADR-002-weight-mapping.md`,
+`ADR-003-fused-prefill-epilogue.md`, `ADR-006-q4k8-repack-default.md` and `docs/benchmarks.md`),
+10,003 tokens, `vipera score ... --ctx 4096 --json`. Two rounds per arm, order reversed in the second
+(A then B, then B then A), one process per arm, same box, no other job running; **every digit below
+reproduces between the rounds**, so the comparison is not noise.
+
+| text (first 6000 bytes of) | tokens | tile (default) | per-entry (`VIPERA_ATTN_GEMM=0`) | Δ nats | % |
+|---|---:|---:|---:|---:|---:|
+| `ADR-001-ggml-q4k-bind.md` | 2076 | 3.020785 | 3.018548 | +0.002237 | +0.074% |
+| `ADR-002-weight-mapping.md` | 1928 | 2.865355 | 2.865029 | +0.000326 | +0.011% |
+| `ADR-003-fused-prefill-epilogue.md` | 2106 | 2.560449 | 2.556229 | +0.004220 | +0.165% |
+| `ADR-006-q4k8-repack-default.md` | 1891 | 2.977243 | 2.977802 | -0.000559 | -0.019% |
+| `docs/benchmarks.md` | 2002 | 2.823423 | 2.822996 | +0.000427 | +0.015% |
+| **all texts** | **10,003** | **2.846178** | **2.844783** | **+0.001395** | **+0.049%** |
+
+Perplexity 17.2218 against 17.1978. Four of five texts get **less** likely, one more — the same
+direction as ADR-004's +0.086% over its own five texts, and smaller. So the regrouping is not free and
+the default now pays for it: **+0.049% mean NLL**, measured here rather than inherited from ADR-004.
+At the resolution ADR-003 quotes for this instrument (~0.003 nats, ±0.1% per text) only the third
+text is clearly above the floor, so the mean is the number to read, not the rows. `VIPERA_ATTN_GEMM=0`
+is the bit-stable path and the way back.
+
+**What this entry does not have.** No measurement between 0.4k and 4k, so nothing here says where the
+chunk crossover sits. No `pp512` row: the depth split above is the only one taken for this change. No
+NLL on ADR-004's original five slices — they are not in the tree, and the set above replaces them for
+future A/Bs because it can be regenerated with five `head -c 6000` commands.
+
+**Withdraws:** the "off by default" statements in the entries and ADRs above — "Attention at depth"'s
+"it is off by default for a *correctness* reason", ADR-004's status line and ADR-005's "ADR-004 still
+holds". The switch is unchanged: `VIPERA_ATTN_GEMM=0` or `VIPERA_ATTN_QBLOCK=0`, either one, restores
+the per-entry path, and the tile is read once per process.
+
+Branch `perf/attn-qblock-default-on`.

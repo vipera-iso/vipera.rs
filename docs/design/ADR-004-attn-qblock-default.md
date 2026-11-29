@@ -1,6 +1,23 @@
 # ADR-004: should `VIPERA_ATTN_QBLOCK` become the default
 
-Status: **Rejected — stays opt-in.** The gain is only 3.2% on a short chunk and 0.87% at depth, in
+Status: **Rejected 2026-11-22 — reversed 2026-11-28: it is the default now.** The rejection below was
+written while the tile kernel could not be entered on a single-entry chunk, so a position's logits
+depended on how many tokens shared its chunk and `logits_each_matches_single_passes` failed with the
+switch on. Single entries now take the tile and the fold is padded to 16, so the reduction order is
+chunk-invariant and that test passes (ledger, "q-block single-entry — 2026-11-28"); at ~4k tokens the
+tile takes attention from 22–23% of a chunk to 16% and the chunk from ~641 to ~622 ms (ledger,
+"q-block default on — 2026-11-28"). `VIPERA_ATTN_GEMM=0` or `VIPERA_ATTN_QBLOCK=0` restores the
+per-entry path.
+
+The +0.086% NLL regression measured in §4 was **re-measured on 2026-11-29**, on a five-text set that can
+be regenerated (`docs/benchmarks.md`, "q-block default on — 2026-11-28"): mean NLL **2.846178 tiled
+against 2.844783 per-entry, +0.049%**, four of five texts worse, every digit reproducing across two
+interleaved rounds. So the arithmetic objection stands and is smaller than §4 found; it is the price the
+default now accepts, and it no longer outweighs ~3% of a chunk at real depth. The "gain shrinks with
+depth" inference in §3 was not turned into a curve; the flip rests on the chunk measurement in the
+ledger entry above, at one depth.
+
+Original status: **Rejected — stays opt-in.** The gain is only 3.2% on a short chunk and 0.87% at depth, in
 exchange for a systematic likelihood regression across all five texts and different output. No line of
 code changes in this commit; the switch stays as it is.
 Date: 2026-11-22 · Owner: *to be filled in* · Supersedes: none
