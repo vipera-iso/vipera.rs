@@ -12,7 +12,10 @@ per-entry path.
 The +0.086% NLL regression measured in §4 was **re-measured on 2026-11-29**, on a five-text set that can
 be regenerated (`docs/benchmarks.md`, "q-block default on — 2026-11-28"): mean NLL **2.846178 tiled
 against 2.844783 per-entry, +0.049%**, four of five texts worse, every digit reproducing across two
-interleaved rounds. So the arithmetic objection stands and is smaller than §4 found; it is the price the
+interleaved rounds. The §4 slices themselves could not be recreated — they were never checked in and the
+source documents have changed since (ADR-003's own "ADR-001, first 60 lines" row reads 1504 tokens, and
+those lines now tokenize to 1457), so the re-measurement is a different, reproducible corpus rather
+than the same one. So the arithmetic objection stands and is smaller than §4 found; it is the price the
 default now accepts, and it no longer outweighs ~3% of a chunk at real depth. The "gain shrinks with
 depth" inference in §3 was not turned into a curve; the flip rests on the chunk measurement in the
 ledger entry above, at one depth.

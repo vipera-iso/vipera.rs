@@ -4047,16 +4047,98 @@ fn attention_qblock_enabled() -> bool {
     })
 }
 
-/// Whether every entry of a chunk reads the same KV blocks, which is what lets one traversal serve
-/// all of them.
-fn one_kv_for_all(kv: &[KvRead<'_>]) -> bool {
-    kv.iter().all(|view| {
-        std::ptr::eq(view.storage, kv[0].storage)
-            && std::ptr::eq(view.table, kv[0].table)
-            && view.tokens_per_block == kv[0].tokens_per_block
-            && view.bytes_per_token == kv[0].bytes_per_token
-            && view.layout == kv[0].layout
-    })
+/// Whether two entries read the same KV view, which is what lets one traversal serve both of them.
+fn same_kv(a: &KvRead<'_>, b: &KvRead<'_>) -> bool {
+    std::ptr::eq(a.storage, b.storage)
+        && std::ptr::eq(a.table, b.table)
+        && a.tokens_per_block == b.tokens_per_block
+        && a.bytes_per_token == b.bytes_per_token
+        && a.layout == b.layout
+}
+
+/// Send every run of entries that share one KV view and consecutive positions through the tile
+/// kernel.
+///
+/// A prompt chunk is one such run. A batched step is not — each sequence has its own block table and
+/// its own length — so it becomes one run per sequence and every run still takes the tile. That is
+/// the point: a position's logits may not depend on how many sequences share the pass, and deciding
+/// the kernel once for the whole pass is what made a batch disagree with the same sequence run alone
+/// (`a_batched_step_matches_every_sequence_run_alone`, 7.995487 batched against 8.098078 alone — the
+/// grouping of the softmax sums, not rounding).
+///
+/// Runs are handed out `max_threads` at a time, which is the entry split the per-entry path had, so a
+/// long-context batch keeps its parallelism.
+fn attend_runs(
+    q: &[f32],
+    kv: &[KvRead<'_>],
+    positions: &[usize],
+    layer: usize,
+    shape: AttnShape,
+    out: &mut [f32],
+) -> Result<(), ViperaError> {
+    let entries = positions.len();
+    let query = shape.heads * shape.head_dim;
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(1);
+    let mut first = 0;
+    while first < entries {
+        let mut end = first + 1;
+        while end < entries
+            && same_kv(&kv[end], &kv[first])
+            && positions[end] == positions[end - 1] + 1
+        {
+            end += 1;
+        }
+        runs.push((first, end));
+        first = end;
+    }
+    if runs.len() == 1 {
+        let workers = quant::max_threads().min(entries.div_ceil(QBLOCK)).max(1);
+        return attend_rows_shared(q, kv, positions, layer, shape, out, workers);
+    }
+    let cap = quant::max_threads().max(1);
+    let mut target = out;
+    let mut done = 0;
+    while done < runs.len() {
+        let stop = (done + cap).min(runs.len());
+        let rows: usize = runs[done..stop]
+            .iter()
+            .map(|&(start, end)| end - start)
+            .sum();
+        let (slice, rest) = target.split_at_mut(rows * query);
+        target = rest;
+        let mut cursor = slice;
+        let mut jobs = Vec::with_capacity(stop - done);
+        for &(start, end) in &runs[done..stop] {
+            let (slot, tail) = cursor.split_at_mut((end - start) * query);
+            cursor = tail;
+            jobs.push((start, end, slot));
+        }
+        let results: Vec<Result<(), ViperaError>> = thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .into_iter()
+                .map(|(start, end, slot)| {
+                    scope.spawn(move || {
+                        attend_rows_shared(
+                            &q[start * query..end * query],
+                            &kv[start..end],
+                            &positions[start..end],
+                            layer,
+                            shape,
+                            slot,
+                            1,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("an attention worker panicked"))
+                .collect()
+        });
+        results.into_iter().collect::<Result<(), ViperaError>>()?;
+        done = stop;
+    }
+    Ok(())
 }
 
 /// A block of a prompt chunk's attention, folded in one traversal of the history.
@@ -4483,17 +4565,16 @@ fn attend_entries(
     // arithmetic, and its own `history` is the only loop bound that reaches it), so the kernel is
     // what makes a position's logits independent of how many tokens share the pass. Deciding by
     // `entries` instead is what made it opt-in: a chunk of eight positions and eight lone passes
-    // disagreed at position 1 (ADR-005).
-    if entries > 0
-        && (kv[0].layout == KvLayout::F16
-            || (kv[0].layout == KvLayout::Q8_0 && shape.head_dim.is_multiple_of(32)))
-        && one_kv_for_all(kv)
+    // disagreed at position 1 (ADR-005). A pass whose entries read different KV views — a batched
+    // step of independent sequences — is split into one run per sequence, so it takes the tile too
+    // instead of falling through to the per-entry kernel and disagreeing with a lone step.
+    if (kv[0].layout == KvLayout::F16
+        || (kv[0].layout == KvLayout::Q8_0 && shape.head_dim.is_multiple_of(32)))
         && !quant::exact_dot_requested()
         && attention_window().is_none()
         && attention_qblock_enabled()
     {
-        let workers = quant::max_threads().min(entries.div_ceil(QBLOCK)).max(1);
-        return attend_rows_shared(q, kv, positions, layer, shape, out, workers);
+        return attend_runs(q, kv, positions, layer, shape, out);
     }
     // Prefill-sparse (DisSparse, arXiv 2611.28522): select the top-`N` rows per entry and attend
     // over them only. Off by default.

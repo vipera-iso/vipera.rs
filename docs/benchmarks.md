@@ -5822,10 +5822,53 @@ At the resolution ADR-003 quotes for this instrument (~0.003 nats, ±0.1% per te
 text is clearly above the floor, so the mean is the number to read, not the rows. `VIPERA_ATTN_GEMM=0`
 is the bit-stable path and the way back.
 
-**What this entry does not have.** No measurement between 0.4k and 4k, so nothing here says where the
-chunk crossover sits. No `pp512` row: the depth split above is the only one taken for this change. No
-NLL on ADR-004's original five slices — they are not in the tree, and the set above replaces them for
-future A/Bs because it can be regenerated with five `head -c 6000` commands.
+**Depth sweep — where the crossover is (2026-11-29).** `vipera generate ... --max-tokens 1 --json`,
+the `compute` figure from the stage micros (the prompt's prefill plus one decode step), three
+interleaved pairs per depth with the order reversed on the even pairs, f16 KV, default threads:
+
+| prompt | tile, median | per-entry, median | Δ | tile / entry tok/s |
+|---:|---:|---:|---:|---:|
+| 348 tokens | 1.691 s | 1.800 s | -6.0% | 205.8 / 193.4 |
+| 809 | 4.065 s | 4.294 s | -5.3% | 199.0 / 188.4 |
+| 1785 | 9.131 s | 10.069 s | -9.3% | 195.5 / 177.3 |
+| 3641 | 21.405 s | 25.356 s | **-15.6%** | 170.1 / 143.6 |
+
+No depth measured prefers the per-entry kernel, and the gain grows with depth — 6% at 350 tokens, 16% at
+3.6k — which is the shape the -47% attention figure predicts, since the tile cuts a phase whose share
+grows. One 809-token tile sample read 4.361 s against its neighbours' 4.060 s; the table carries the
+medians. Nothing below 348 tokens was measured, so "never slower" is a claim about 348 tokens and up.
+
+**ADR-004's five texts cannot be reconstructed.** Its slices were ad-hoc and were never checked in, and
+the documents have moved since: ADR-003's own row pins "ADR-001, first 60 lines" at 1504 tokens, and
+those 60 lines now tokenize to 1457. No section boundary of ADR-001 or ADR-003 lands on 986 / 1492 /
+1494 / 1697 / 2444. Three approximations were measured anyway — first 3900 bytes of ADR-001, lines
+66-334 of ADR-001, and §2 of ADR-003, at 1465 / 1903 / 1358 tokens:
+
+| slice | tokens | tile | per-entry | Δ |
+|---|---:|---:|---:|---:|
+| ADR-001 opening, approx | 1465 | 2.917849 | 2.916814 | +0.036% |
+| ADR-001 §2-end, approx | 1903 | 3.032108 | 3.033876 | -0.058% |
+| ADR-003 §2, approx | 1358 | 2.664698 | 2.663312 | +0.052% |
+| all three | 4726 | 2.8911 | 2.8919 | -0.026% |
+
+Two worse, one better, the mean moving the other way: at 4.7k tokens this set does not separate the arms
+at all. Its absolute values are not ADR-004's either (its "ADR-001 opening" read 3.324126), which is the
+other reason it proves no identity. The 10k-token reproducible set above is what measured the penalty,
+and it — not these slices — is what a future A/B should use.
+
+**A batched step takes the tile too (fix, 2026-11-29).** With the default on, `cargo test --workspace`
+failed at `a_batched_step_matches_every_sequence_run_alone` (batched 7.995487 against alone 8.098078 — a
+0.1-logit gap, the softmax grouping and not rounding) and at
+`a_batch_that_splits_across_kernel_widths_matches_every_sequence_run_alone`.
+The cause was dispatch, not arithmetic: the kernel was decided once per pass, a batch carries one KV
+view per sequence so `one_kv_for_all` was false and the pass fell through to the per-entry kernel,
+while the same sequence decoded alone took the tile — two reduction orders for one position.
+`attend_runs` now splits a pass into runs that share one KV view *and* consecutive positions (a prompt
+chunk is one run, a batch is one per sequence) and sends every run through `attend_rows_shared`; both
+tests pass, and batched decode was not timed for this fix.
+
+**What this entry does not have.** No `pp512` row: the depth sweep above replaced it. No NLL on
+ADR-004's original five slices — see the paragraph above on why they are gone.
 
 **Withdraws:** the "off by default" statements in the entries and ADRs above — "Attention at depth"'s
 "it is off by default for a *correctness* reason", ADR-004's status line and ADR-005's "ADR-004 still
