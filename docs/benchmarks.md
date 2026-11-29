@@ -5933,3 +5933,24 @@ Decode is untouched: a step has `B == 1`, outside the band's `16..=128` window, 
 form exactly as before.
 
 Branch `perf/tiled-a-parity`.
+
+## Attention tile shape: 32x64 is already the best of the four tried — 2026-11-29
+
+With the tiled kernel now the default, attention is the largest phase of a late chunk: on a
+3,499-token prompt, `PROFILEPASS` reads attention **42–51%** of the last chunks (q4_k 40–46%, q6_k
+8–16%). That made the two tile constants worth a sweep. Two runs per arm, same prompt, 8 threads
+pinned, `compute` micros of the whole prompt (baseline 21.96 / 23.46 s — the host moves ±5%, so only
+the size of the differences is readable):
+
+| `Q_TILE` x `KV_TILE` | runs | vs baseline |
+|---|---|---:|
+| **32 x 64 (shipped)** | 21.96 / 23.46 s | — |
+| 64 x 64 | 26.42 / 26.46 s | **+18%** |
+| 16 x 64 | 24.15 / 27.98 s | worse, and noisy |
+| 32 x 128 | 23.22 / 23.27 s | +4% |
+
+No arm wins, so the constants stay. `Q_TILE` alone is bit-identical (each query's result depends only
+on the KV tile order, not on how many queries share the pass), which is why it was tried first; the
+`KV_TILE` arm does change the accumulation order and would have needed its own NLL row had it won.
+
+Branch `perf/tiled-a-parity`.
