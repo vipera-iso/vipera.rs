@@ -9368,6 +9368,45 @@ mod tests {
                 gflops(probe),
                 real / probe,
             );
+            // The same probe through the W-1a band (`VIPERA_TILED_A`), which is the path the ik
+            // epilogue would actually live on: the activation's scale is already per 256, so the
+            // one-op form is correct there rather than a pricing stand-in.
+            let tiled: Vec<crate::quant::TiledActivation> = (0..B)
+                .map(|_| {
+                    let x: Vec<f32> = (0..cols).map(|_| arng.unit()).collect();
+                    crate::quant::TiledActivation::new(&x)
+                })
+                .collect();
+            let act_a: [&crate::quant::TiledActivation; B] = std::array::from_fn(|i| &tiled[i]);
+            let mut arm_a = |probe: bool| -> f64 {
+                PER_BLOCK_EPI_PROBE.store(probe, Ordering::Relaxed);
+                let mut best = f64::INFINITY;
+                for _ in 0..5 {
+                    let start = std::time::Instant::now();
+                    let ok = try_q4k_matvec_tiled_range_a::<B>(
+                        &matrix, stride, 0, count, &act_a, &mut out,
+                    );
+                    assert!(ok, "W-1a band must accept this shape");
+                    std::hint::black_box(&out);
+                    best = best.min(start.elapsed().as_secs_f64());
+                }
+                best
+            };
+            let (mut real_a, mut probe_a) = (f64::INFINITY, f64::INFINITY);
+            for _ in 0..2 {
+                real_a = real_a.min(arm_a(false));
+                probe_a = probe_a.min(arm_a(true));
+            }
+            PER_BLOCK_EPI_PROBE.store(false, Ordering::Relaxed);
+            println!(
+                "  via W-1a (per-256): real {:>7.1} ms {:>6.1} GFLOPS | one-op {:>7.1} ms \
+                 {:>6.1} GFLOPS | {:.3}x",
+                real_a * 1e3,
+                gflops(real_a),
+                probe_a * 1e3,
+                gflops(probe_a),
+                real_a / probe_a,
+            );
         }
     }
 
