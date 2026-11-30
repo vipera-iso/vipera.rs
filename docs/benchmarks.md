@@ -6269,3 +6269,35 @@ already points at — for Q4_K the equivalent pair was priced at +29-56%, here t
 worth up to 2.46x. The cost is the same as ADR-008's: 256 bytes of repacked `i8` per 210-byte block,
 1.22x the bytes, traded against a streaming budget that matters for Q4_K's 1112 M parameters but not
 for Q6_K's 198 M.
+
+### 2026-11-30 — a lone entry's tile, split by head (`VIPERA_ATTN_TILE_HEADS`)
+
+Decode at B=1 is one row, so `attend_rows_shared` had one tile and its `workers =
+max_threads().min(entries.div_ceil(32))` was 1: the tile ran on a single thread even with eight. The
+heads inside a tile are independent — a head's score GEMM, its softmax row and its value fold read
+only that head's slice of the same decoded K/V tile — so the workers can split `head_first..head_last`
+instead of the entries. On, by default, `VIPERA_ATTN_TILE_HEADS=0` puts the one-worker arm back.
+
+The split is bit-identical, not an approximation: `qblock_head_split_is_bit_identical_to_one_worker`
+runs the same call at 2, 3 and 8 workers and compares the output slices with `assert_eq!` on `f32`,
+and a 40-token greedy run is the same text as the one-worker arm. That is the difference from
+`VIPERA_ATTN_DECODE_ENTRY`, which dispatches to the per-entry path and is 2.25x but is only within
+rounding, so it fails the batch parity tests and stays off.
+
+i5-11300H, `VIPERA_THREADS=8`, ctx 8192, five interleaved pairs (step ms, switch off → on):
+
+| pair | off | on | ratio |
+|---|---:|---:|---:|
+| 1 | 90.37 | 58.90 | 1.534x |
+| 2 | 90.80 | 58.30 | 1.558x |
+| 3 | 93.00 | 58.26 | 1.596x |
+| 4 | 96.15 | 64.74 | 1.485x |
+| 5 | 97.46 | 62.24 | 1.566x |
+
+Median **1.55x** on the step, attention 59-65 ms → 28-32 ms. Contexts: 1024 step 46.5 → 39.6
+(attn 17.1 → 9.1), 4096 step 94.3 → 63.9 (attn 63.0 → 30.6).
+
+It is not the per-entry path's 2.25x because every head-split worker still decodes the K/V tile for
+its own head range — two KV heads over eight workers means the rows are decoded four times over —
+and one query row per GEMM is the tile's worst shape. Sharing the decode across workers while
+keeping the split (a per-kv-head broadcast tile) is the next lever here.
