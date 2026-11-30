@@ -4524,6 +4524,7 @@ struct Q6TileHalf {
 /// `ROW_WIN`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
 #[inline]
+#[allow(clippy::too_many_arguments)]
 unsafe fn q6k_tile_rows<const R: usize>(
     wq: *const u8,
     coef: &[[f32; 32]; 16],
@@ -4532,6 +4533,7 @@ unsafe fn q6k_tile_rows<const R: usize>(
     dst: *mut f32,
     dst_stride: usize,
     no_epi: bool,
+    no_weight: bool,
 ) {
     // SAFETY: the contract above.
     unsafe {
@@ -4543,10 +4545,16 @@ unsafe fn q6k_tile_rows<const R: usize>(
                 let grp = k * 4 + g;
                 let codes = _mm512_loadu_si512(tile.act.add(grp * 64) as *const __m512i);
                 for (t, slot) in acc.iter_mut().enumerate() {
-                    let word = u32::from_le(std::ptr::read_unaligned(
-                        wq.add(t * 256 + grp * 4) as *const u32
-                    ));
-                    *slot = _mm512_dpbusd_epi32(*slot, _mm512_set1_epi32(word as i32), codes);
+                    // Probe arm: a constant weight prices the per-call scalar load and
+                    // broadcast against the `dpbusd` itself.
+                    let word = if no_weight {
+                        0x1111_1111_i32
+                    } else {
+                        u32::from_le(std::ptr::read_unaligned(
+                            wq.add(t * 256 + grp * 4) as *const u32
+                        )) as i32
+                    };
+                    *slot = _mm512_dpbusd_epi32(*slot, _mm512_set1_epi32(word), codes);
                 }
             }
             let dxv = _mm512_loadu_ps(tile.dxs.add(k * 16));
@@ -4749,6 +4757,7 @@ pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
         let blocks = stride / 210;
         let no_epi = tiled_no_epi();
         let no_unpack = tiled_no_unpack();
+        let no_weight = tiled_no_weight();
         let mut wq = vec![0_u8; ROW_WIN * 256];
         // `d * scale` per 16-value group and row, group-major so a band reads one contiguous run.
         let mut coef = [[0.0_f32; ROW_WIN]; 16];
@@ -4867,6 +4876,7 @@ pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
                                 dst,
                                 stride_cols,
                                 no_epi,
+                                no_weight,
                             );
                             band += BAND;
                         } else {
@@ -4878,6 +4888,7 @@ pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
                                 dst,
                                 stride_cols,
                                 no_epi,
+                                no_weight,
                             );
                             band += 1;
                         }
@@ -9458,6 +9469,71 @@ mod tests {
             probe * 1e3,
             bytes / probe / 1e9,
             real / probe,
+        );
+    }
+
+    /// The third share of the Q6_K tiled band: the same kernel with the per-`dpbusd` scalar weight
+    /// load and broadcast replaced by a constant. Together with the unpack and epilogue probes this
+    /// splits the band into walk+dot, unpack, epilogue and these two instructions per `dpbusd`.
+    #[test]
+    #[ignore = "measurement, not a correctness check"]
+    fn bench_q6k_weight_probe() {
+        use std::sync::atomic::Ordering;
+        if !vnni512_available() {
+            return;
+        }
+        let mut rng = Rng(0x0dd6_ba11_0000_0004);
+        let (rows, cols, copies) = (8960usize, 1536usize, 8usize);
+        let blocks = cols / 256;
+        let stride = blocks * 210;
+        let row = q6k_row(&mut rng, blocks);
+        let data: Vec<u8> = (0..rows * copies).flat_map(|_| row.clone()).collect();
+        let count = rows * copies;
+        let source: Vec<Vec<f32>> = (0..16)
+            .map(|_| (0..cols).map(|_| rng.unit()).collect())
+            .collect();
+        let xs_vec: Vec<QuantizedX> = source.iter().map(|x| QuantizedX::new(x)).collect();
+        let xs: [&QuantizedX; 16] = std::array::from_fn(|e| &xs_vec[e]);
+        let mut out = vec![0.0_f32; 16 * count];
+        fn timed(
+            data: &[u8],
+            stride: usize,
+            count: usize,
+            xs: &[&QuantizedX; 16],
+            out: &mut [f32],
+        ) -> f64 {
+            let mut best = f64::INFINITY;
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                try_q6k_matvec_tiled_range(data, stride, 0, count, xs, out, None);
+                std::hint::black_box(&out);
+                best = best.min(start.elapsed().as_secs_f64());
+            }
+            best
+        }
+        let (mut real, mut probe) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..2 {
+            NO_WEIGHT_PROBE.store(false, Ordering::Relaxed);
+            real = real.min(timed(&data, stride, count, &xs, &mut out));
+            NO_WEIGHT_PROBE.store(true, Ordering::Relaxed);
+            probe = probe.min(timed(&data, stride, count, &xs, &mut out));
+        }
+        // All three removed at once: if the shares were additive, this is the sum's prediction.
+        NO_WEIGHT_PROBE.store(true, Ordering::Relaxed);
+        NO_UNPACK_PROBE.store(true, Ordering::Relaxed);
+        NO_EPI_PROBE.store(true, Ordering::Relaxed);
+        let all = timed(&data, stride, count, &xs, &mut out);
+        NO_WEIGHT_PROBE.store(false, Ordering::Relaxed);
+        NO_UNPACK_PROBE.store(false, Ordering::Relaxed);
+        NO_EPI_PROBE.store(false, Ordering::Relaxed);
+        println!(
+            "q6k weight probe {rows}x{cols} x16 x{copies}: real {:>7.1} ms | \
+             no-weight {:>7.1} ms | {:.3}x | all three off {:>7.1} ms | {:.3}x",
+            real * 1e3,
+            probe * 1e3,
+            real / probe,
+            all * 1e3,
+            real / all,
         );
     }
 

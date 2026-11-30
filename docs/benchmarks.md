@@ -6200,3 +6200,33 @@ Why the harness that came with the patch read lower than the engine: `decode_til
 calls `attend_rows_shared` 488 times over the same 4 MB of KV and keeps the best of five, so it
 measures a hot loop; the engine walks the same KV once per layer, cold. Same kernel, 1.36 vs
 2.2 ms/layer. The harness' *ratios* still held — its serial arm is the same one measured above.
+
+## Where the Q6_K tiled band's 43% goes: three instruction streams, not one — 2026-11-30
+
+Branch `perf/q6k-split-probe`, test-only probes (no default touched). Shape 8960x1536, `B = 16`,
+8 copies, one call, `taskset -c 0-7 VIPERA_THREADS=8`, release, best of 3, single-threaded kernel:
+
+| arm | time | vs real |
+|---|---:|---:|
+| real | 23.0 / 23.4 ms | — |
+| unpack skipped (`NO_UNPACK_PROBE`, existing) | 22.0 | 1.08x, **7.4%** |
+| epilogue folded (`NO_EPI_PROBE`, existing) | 19.9 | 1.17x, **14.7%** |
+| weight load + broadcast → constant (`NO_WEIGHT_PROBE` on the Q6_K band, new) | 18.4 / 18.5 | 1.24–1.27x, **~20%** |
+| all three off | 12.7 / 13.1 | 1.79–1.82x, **43–45%** |
+
+The three shares are additive to within noise (7.4 + 14.7 + 20 = 42%, all-off = 43–45%), so the
+missing 43% is **not** one bottleneck: it is three per-`dpbusd` instruction streams of comparable size.
+Each needs a different contract, and none of them is a tighter loop:
+
+1. **6-bit unpack, 7.4%** — removable only by a load-time repack at 256 B per 210-byte block (1.35x the
+   bytes, so it is a traffic trade, ADR-008's problem).
+2. **Epilogue, 14.7%** — four vector ops plus two broadcasts per (row, sub-block); removable by a
+   per-256-block activation scale (`block_q8_K`), which this repo's one-scale-per-32 activations do not
+   allow.
+3. **Scalar weight load + `vpbroadcastd` per `dpbusd`, ~20%** — the same instruction pair already priced
+   at +29–56% for Q4_K (CONSTRAINTS §Rejected, repack row). It is the largest single item here too, and
+   the one with a known shape on the other side: row-contiguous `i8` weights and a vector activation load.
+
+`NO_WEIGHT_PROBE` was previously reachable only from the Q4_K band; `q6k_tile_rows` now takes the same
+test-only flag (`tiled_no_weight()` folds to `false` outside `cfg(test)`). Both probes read a runtime
+bool, so the "real" arm carries one predictable compare per `dpbusd` that the shipped build does not.
