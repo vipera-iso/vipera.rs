@@ -95,9 +95,10 @@ use std::arch::x86_64::{
     _mm256_shuffle_epi32, _mm256_slli_epi16, _mm256_slli_epi32, _mm256_srli_epi16,
     _mm256_srli_epi32, _mm256_srlv_epi32, _mm256_storeu_ps, _mm256_storeu_si256, _mm256_sub_epi16,
     _mm256_sub_epi32, _mm256_sub_ps, _mm512_add_epi32, _mm512_add_ps, _mm512_cvtepi32_ps,
-    _mm512_dpbusd_epi32, _mm512_fmadd_ps, _mm512_fnmadd_ps, _mm512_loadu_ps, _mm512_loadu_si512,
-    _mm512_mul_ps, _mm512_mullo_epi32, _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_ps,
-    _mm512_setzero_si512, _mm512_storeu_ps, _mm512_sub_ps,
+    _mm512_cvtph_ps, _mm512_dpbusd_epi32, _mm512_fmadd_ps, _mm512_fnmadd_ps, _mm512_loadu_ps,
+    _mm512_loadu_si512, _mm512_mul_ps, _mm512_mullo_epi32, _mm512_set1_epi32, _mm512_set1_ps,
+    _mm512_setzero_ps, _mm512_setzero_si512, _mm512_shuffle_f32x4, _mm512_shuffle_ps,
+    _mm512_storeu_ps, _mm512_sub_ps, _mm512_unpackhi_ps, _mm512_unpacklo_ps,
 };
 
 use vipera_core::gguf::GgmlType;
@@ -547,6 +548,45 @@ unsafe fn exp_x8(value: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 
         23,
     );
     _mm256_mul_ps(polynomial, _mm256_castsi256_ps(exponent))
+}
+
+/// The largest of `values`, `f32::NEG_INFINITY` for none, ignoring NaN: what
+/// `values.iter().copied().fold(f32::NEG_INFINITY, f32::max)` returns, without that fold's
+/// one-at-a-time dependency chain (`f32::max` keeps NaN semantics, so the compiler will not
+/// vectorize it). A maximum is order-independent, so the lanes give the same value; only a maximum
+/// of exactly zero can differ, in the sign of that zero, which nothing downstream distinguishes.
+pub(crate) fn max_of(values: &[f32]) -> f32 {
+    if values.len() >= 16 && std::is_x86_feature_detected!("avx512f") {
+        // SAFETY: AVX-512F was just detected and the kernel reads `len` values.
+        return unsafe { max_of_avx512(values.as_ptr(), values.len()) };
+    }
+    values.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+}
+
+/// # Safety
+///
+/// AVX-512F, and `values` holds `len` readable floats.
+#[target_feature(enable = "avx512f")]
+unsafe fn max_of_avx512(values: *const f32, len: usize) -> f32 {
+    use std::arch::x86_64::{_mm512_mask_loadu_ps, _mm512_max_ps, _mm512_reduce_max_ps};
+    // SAFETY: the caller guarantees the feature and the extent; the masked tail load touches only
+    // the `len - at` lanes it enables.
+    unsafe {
+        // `max(value, accumulator)` returns the accumulator for a NaN value, as `f32::max` skips it.
+        let mut best = _mm512_set1_ps(f32::NEG_INFINITY);
+        let mut at = 0;
+        while at + 16 <= len {
+            best = _mm512_max_ps(_mm512_loadu_ps(values.add(at)), best);
+            at += 16;
+        }
+        if at < len {
+            let mask = (1_u16 << (len - at)) - 1;
+            let tail =
+                _mm512_mask_loadu_ps(_mm512_set1_ps(f32::NEG_INFINITY), mask, values.add(at));
+            best = _mm512_max_ps(tail, best);
+        }
+        _mm512_reduce_max_ps(best)
+    }
 }
 
 /// `sum(e^(values[i] - shift))` for every i, each value replaced by its exponential: one head's
@@ -3753,91 +3793,10 @@ pub(crate) fn try_q4k_matvec_tiled_range<const B: usize>(
     {
         return false;
     }
-    let live = if q4k_live_repack_enabled() && first_row + count <= data.len() / stride {
-        Some(q4k_live_repack(data, stride))
-    } else {
-        None
-    };
     // SAFETY: vnni512_available checked the CPU and the lengths above match
     // the kernel's contract.
-    unsafe {
-        q4k_matvec_tiled_range(
-            data,
-            stride,
-            first_row,
-            count,
-            xs,
-            sums,
-            out,
-            tile,
-            live.as_deref(),
-        )
-    };
+    unsafe { q4k_matvec_tiled_range(data, stride, first_row, count, xs, sums, out, tile) };
     true
-}
-
-/// Whether the live Q4_K repack is on: `VIPERA_Q4K_REPACK`, default off.
-///
-/// The pack holds each 256-value block's nibbles unpacked to one `u8` per weight: 256 bytes per
-/// 144-byte block, 1.78x the weight bytes. It is bit-identical to the shipped kernel — the unpack is
-/// exact, so moving it out of the per-token loop changes no sum — and it exists to price the
-/// bandwidth that the wider layout costs on a streaming path.
-pub(crate) fn q4k_live_repack_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VIPERA_Q4K_REPACK")
-            .ok()
-            .is_some_and(|value| {
-                let value = value.trim();
-                !value.is_empty() && value != "0"
-            })
-    })
-}
-
-/// A Q4_K matrix with its nibbles unpacked to one `u8` per weight, block-major:
-/// `w[(b * rows + r) * 256 + v]`, the layout `q4k_tiled_band` reads.
-pub(crate) struct Q4KLiveRepack {
-    pub(crate) blocks: usize,
-    pub(crate) rows: usize,
-    pub(crate) w: Vec<u8>,
-}
-
-/// Unpack every block of `data` (`rows` rows of `stride` bytes) once.
-fn pack_q4k_live(data: &[u8], stride: usize, rows: usize) -> Q4KLiveRepack {
-    let blocks = stride / 144;
-    let mut w = vec![0_u8; blocks * rows * 256];
-    for b in 0..blocks {
-        for r in 0..rows {
-            let block = &data[r * stride + b * 144..][..144];
-            let wrow = &mut w[(b * rows + r) * 256..][..256];
-            for j in 0..4 {
-                let packed = &block[16 + j * 32..][..32];
-                for (i, byte) in packed.iter().enumerate() {
-                    wrow[j * 64 + i] = byte & 0x0f;
-                    wrow[j * 64 + 32 + i] = byte >> 4;
-                }
-            }
-        }
-    }
-    Q4KLiveRepack { blocks, rows, w }
-}
-
-/// The repack of the matrix at `data`, built on first use and kept for every later token.
-fn q4k_live_repack(data: &[u8], stride: usize) -> std::sync::Arc<Q4KLiveRepack> {
-    type Cache = std::sync::Mutex<
-        std::collections::HashMap<(usize, usize, usize), std::sync::Arc<Q4KLiveRepack>>,
-    >;
-    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-    let key = (data.as_ptr() as usize, data.len(), stride);
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut map = cache.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(hit) = map.get(&key) {
-        return std::sync::Arc::clone(hit);
-    }
-    let rows = data.len() / stride;
-    let packed = std::sync::Arc::new(pack_q4k_live(data, stride, rows));
-    map.insert(key, std::sync::Arc::clone(&packed));
-    packed
 }
 
 /// Whether the 256-bit band runs: AVX2, no 512-bit VNNI tile, and no `VIPERA_TILED_AVX2=0`.
@@ -4246,7 +4205,6 @@ unsafe fn q4k_tiled_matvec_worker<const B: usize>(
     dxs: &[f32],
     sumt: &[f32],
     out: &mut [f32],
-    repack: Option<&Q4KLiveRepack>,
 ) {
     // SAFETY: the caller validated the lengths the module contract describes; every load below
     // stays inside the rows, blocks, and activation slices.
@@ -4262,16 +4220,7 @@ unsafe fn q4k_tiled_matvec_worker<const B: usize>(
         debug_assert!(halves <= MAX_HALVES);
         let stride_cols = halves * COLS;
         let blocks = stride / 144;
-        if let Some(repack) = repack {
-            debug_assert_eq!(repack.blocks, blocks);
-            debug_assert!(first_row + count <= repack.rows);
-        }
-        // With a live repack the unpack below has nothing to do, so its row is not built.
-        let mut wq = if repack.is_some() {
-            Vec::new()
-        } else {
-            vec![0_u8; ROW_WIN * 256]
-        };
+        let mut wq = vec![0_u8; ROW_WIN * 256];
         let mut scales = vec![[0_i32; 8]; ROW_WIN];
         let mut mins = vec![[0_i32; 8]; ROW_WIN];
         // `d * scale` and `dmin * min` are fixed for a row and sub-block once the block is read, and
@@ -4343,7 +4292,7 @@ unsafe fn q4k_tiled_matvec_worker<const B: usize>(
                         scale_f[r][s] = dvec[r] * f32::from(scale);
                         min_f[r][s] = dminvec[r] * f32::from(min);
                     }
-                    if !no_unpack && repack.is_none() {
+                    if !no_unpack {
                         let wrow = wq.as_mut_ptr().add(r * 256);
                         for j in 0..4 {
                             let packed =
@@ -4355,15 +4304,7 @@ unsafe fn q4k_tiled_matvec_worker<const B: usize>(
                         }
                     }
                 }
-                // The repack holds each row's 256 codes at `(b * rows + r) * 256`, the same
-                // addresses the unpack above would have written, for every row of the window.
-                let wq_ptr = match repack {
-                    Some(repack) => repack
-                        .w
-                        .as_ptr()
-                        .add((b * repack.rows + first_row + win) * 256),
-                    None => wq.as_ptr(),
-                };
+                let wq_ptr = wq.as_ptr();
                 for half in 0..halves {
                     let half_act = act.as_ptr().add((b * halves + half) * 64 * COLS * 4);
                     let dxs_ptr = dxs.as_ptr().add((b * halves + half) * 8 * COLS);
@@ -4460,7 +4401,6 @@ pub(crate) unsafe fn q4k_matvec_tiled_range<const B: usize>(
     sums: &[&[f32]; B],
     out: &mut [f32],
     tile: Option<&SharedTile>,
-    repack: Option<&Q4KLiveRepack>,
 ) {
     unsafe {
         const COLS: usize = 16;
@@ -4502,9 +4442,7 @@ pub(crate) unsafe fn q4k_matvec_tiled_range<const B: usize>(
                 }
             }
         }
-        q4k_tiled_matvec_worker::<B>(
-            data, stride, first_row, count, act, &dxs, &sumt, out, repack,
-        );
+        q4k_tiled_matvec_worker::<B>(data, stride, first_row, count, act, &dxs, &sumt, out);
     }
 }
 
@@ -4593,8 +4531,7 @@ pub(crate) unsafe fn q4k_matvec_tiled_range_a<const B: usize>(
                 }
             }
         }
-        // The W-1a band keeps the per-call unpack: the repack is measured on the per-32 path.
-        q4k_tiled_matvec_worker::<B>(data, stride, first_row, count, &act, &dxs, &sumt, out, None);
+        q4k_tiled_matvec_worker::<B>(data, stride, first_row, count, &act, &dxs, &sumt, out);
     }
 }
 
@@ -4627,7 +4564,6 @@ struct Q6TileHalf {
 /// `ROW_WIN`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
 #[inline]
-#[allow(clippy::too_many_arguments)]
 unsafe fn q6k_tile_rows<const R: usize>(
     wq: *const u8,
     coef: &[[f32; 32]; 16],
@@ -4636,7 +4572,6 @@ unsafe fn q6k_tile_rows<const R: usize>(
     dst: *mut f32,
     dst_stride: usize,
     no_epi: bool,
-    no_weight: bool,
 ) {
     // SAFETY: the contract above.
     unsafe {
@@ -4648,16 +4583,10 @@ unsafe fn q6k_tile_rows<const R: usize>(
                 let grp = k * 4 + g;
                 let codes = _mm512_loadu_si512(tile.act.add(grp * 64) as *const __m512i);
                 for (t, slot) in acc.iter_mut().enumerate() {
-                    // Probe arm: a constant weight prices the per-call scalar load and
-                    // broadcast against the `dpbusd` itself.
-                    let word = if no_weight {
-                        0x1111_1111_i32
-                    } else {
-                        u32::from_le(std::ptr::read_unaligned(
-                            wq.add(t * 256 + grp * 4) as *const u32
-                        )) as i32
-                    };
-                    *slot = _mm512_dpbusd_epi32(*slot, _mm512_set1_epi32(word), codes);
+                    let word = u32::from_le(std::ptr::read_unaligned(
+                        wq.add(t * 256 + grp * 4) as *const u32
+                    ));
+                    *slot = _mm512_dpbusd_epi32(*slot, _mm512_set1_epi32(word as i32), codes);
                 }
             }
             let dxv = _mm512_loadu_ps(tile.dxs.add(k * 16));
@@ -4820,101 +4749,10 @@ pub(crate) fn try_q6k_matvec_tiled_range<const B: usize>(
     {
         return false;
     }
-    let live = if q6k_live_repack_enabled() && first_row + count <= data.len() / stride {
-        Some(q6k_live_repack(data, stride))
-    } else {
-        None
-    };
     // SAFETY: vnni512_available checked the CPU and the lengths above match
     // the kernel's contract.
-    unsafe {
-        q6k_matvec_tiled_range(
-            data,
-            stride,
-            first_row,
-            count,
-            xs,
-            out,
-            tile,
-            live.as_deref(),
-        )
-    };
+    unsafe { q6k_matvec_tiled_range(data, stride, first_row, count, xs, out, tile) };
     true
-}
-
-/// Whether the live Q6_K repack is on: `VIPERA_Q6K_REPACK`, default off.
-///
-/// It is bit-identical to the shipped kernel — the pack only moves the six-bit unpack out of the
-/// per-token loop, it does not regroup a sum — so the switch is for memory, not for results: the
-/// repack costs 256 bytes per 210-byte block, 1.22x the weight bytes, per Q6_K matrix.
-pub(crate) fn q6k_live_repack_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VIPERA_Q6K_REPACK")
-            .ok()
-            .is_some_and(|value| {
-                let value = value.trim();
-                !value.is_empty() && value != "0"
-            })
-    })
-}
-
-/// A Q6_K matrix with its six-bit codes unpacked to one `u8` per weight, block-major:
-/// `w[(b * rows + r) * 256 + v]`, the layout `q6k_tile_rows` reads.
-pub(crate) struct Q6KLiveRepack {
-    pub(crate) blocks: usize,
-    pub(crate) rows: usize,
-    pub(crate) w: Vec<u8>,
-}
-
-/// Unpack every block of `data` (`rows` rows of `stride` bytes) once.
-fn pack_q6k_live(data: &[u8], stride: usize, rows: usize) -> Q6KLiveRepack {
-    let blocks = stride / 210;
-    let mut w = vec![0_u8; blocks * rows * 256];
-    for b in 0..blocks {
-        for r in 0..rows {
-            let block = &data[r * stride + b * 210..][..210];
-            let wrow = &mut w[(b * rows + r) * 256..][..256];
-            for half in 0..2 {
-                let ql = &block[half * 64..][..64];
-                let qh = &block[128 + half * 32..][..32];
-                for l in 0..32 {
-                    let lo = ql[l];
-                    let hi = ql[32 + l];
-                    let h = qh[l];
-                    let base = half * 128 + l;
-                    // The same four stores the per-call unpack makes, in the same order.
-                    wrow[base] = (lo & 0x0f) | ((h & 0x03) << 4);
-                    wrow[base + 32] = (hi & 0x0f) | (((h >> 2) & 0x03) << 4);
-                    wrow[base + 64] = (lo >> 4) | (((h >> 4) & 0x03) << 4);
-                    wrow[base + 96] = (hi >> 4) | (((h >> 6) & 0x03) << 4);
-                }
-            }
-        }
-    }
-    Q6KLiveRepack { blocks, rows, w }
-}
-
-/// The repack of the matrix at `data`, built on first use and kept for every later token.
-///
-/// Keyed by the slice's address and length plus the stride. A tensor is one address range for the
-/// life of the process here (`WeightSource` owns the mapping), so the key pins one matrix; the
-/// length and stride are in it so a reused address cannot pass for another shape.
-fn q6k_live_repack(data: &[u8], stride: usize) -> std::sync::Arc<Q6KLiveRepack> {
-    type Cache = std::sync::Mutex<
-        std::collections::HashMap<(usize, usize, usize), std::sync::Arc<Q6KLiveRepack>>,
-    >;
-    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-    let key = (data.as_ptr() as usize, data.len(), stride);
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut map = cache.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(hit) = map.get(&key) {
-        return std::sync::Arc::clone(hit);
-    }
-    let rows = data.len() / stride;
-    let packed = std::sync::Arc::new(pack_q6k_live(data, stride, rows));
-    map.insert(key, std::sync::Arc::clone(&packed));
-    packed
 }
 
 /// Tiled Q6_K matvec range, the Q6_K twin of [`q4k_matvec_tiled_range`]:
@@ -4930,7 +4768,6 @@ fn q6k_live_repack(data: &[u8], stride: usize) -> std::sync::Arc<Q6KLiveRepack> 
 /// every `xs[e].d` one entry per 32-value group, and the CPU must support
 /// AVX-512F/BW/VNNI (the caller checks via [`vnni512_available`]).
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
     data: &[u8],
     stride: usize,
@@ -4939,7 +4776,6 @@ pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
     xs: &[&QuantizedX; B],
     out: &mut [f32],
     tile: Option<&SharedTile>,
-    repack: Option<&Q6KLiveRepack>,
 ) {
     // SAFETY: the module contract above; every load below stays inside the
     // rows, blocks, and activation slices the caller validated.
@@ -4953,17 +4789,7 @@ pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
         let blocks = stride / 210;
         let no_epi = tiled_no_epi();
         let no_unpack = tiled_no_unpack();
-        let no_weight = tiled_no_weight();
-        if let Some(repack) = repack {
-            debug_assert_eq!(repack.blocks, blocks);
-            debug_assert!(first_row + count <= repack.rows);
-        }
-        // With a live repack the unpack below has nothing to do, so the scratch row is not built.
-        let mut wq = if repack.is_some() {
-            Vec::new()
-        } else {
-            vec![0_u8; ROW_WIN * 256]
-        };
+        let mut wq = vec![0_u8; ROW_WIN * 256];
         // `d * scale` per 16-value group and row, group-major so a band reads one contiguous run.
         let mut coef = [[0.0_f32; ROW_WIN]; 16];
         // Activation tile for every block, built once and reused by every row window.
@@ -5043,9 +4869,6 @@ pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
                     if no_unpack {
                         continue;
                     }
-                    if repack.is_some() {
-                        continue;
-                    }
                     let wrow = wq.as_mut_ptr().add(r * 256);
                     for half in 0..2 {
                         let ql = block.add(half * 64);
@@ -5062,15 +4885,7 @@ pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
                         }
                     }
                 }
-                // The repack stores each row's 256 codes at `(b * rows + r) * 256`, so a window's
-                // band is one contiguous run — the same addresses `wq` holds, without the rebuild.
-                let wq_ptr = match repack {
-                    Some(repack) => repack
-                        .w
-                        .as_ptr()
-                        .add((b * repack.rows + first_row + win) * 256),
-                    None => wq.as_ptr(),
-                };
+                let wq_ptr = wq.as_ptr();
                 for col_half in 0..halves {
                     let at = b * halves + col_half;
                     let tile = Q6TileHalf {
@@ -5092,7 +4907,6 @@ pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
                                 dst,
                                 stride_cols,
                                 no_epi,
-                                no_weight,
                             );
                             band += BAND;
                         } else {
@@ -5104,7 +4918,6 @@ pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
                                 dst,
                                 stride_cols,
                                 no_epi,
-                                no_weight,
                             );
                             band += 1;
                         }
@@ -5594,31 +5407,19 @@ pub(crate) unsafe fn q4k_dot_vnni(row: &[u8], xq: &[i8], dx: &[f32], sums: &[f32
 /// Safe to call: it uses the eight-lane conversion when the CPU has `f16c` and a value at a
 /// time otherwise.
 pub(crate) fn f16_row_to_f32(row: &[u8], out: &mut [f32]) {
-    use std::arch::x86_64::{_mm_loadu_si128, _mm256_cvtph_ps, _mm256_storeu_ps};
     let length = row.len() / 2;
     let keep = out.len().min(length);
     let out = &mut out[..keep];
     let values = out.len();
+    if values >= 8 && std::is_x86_feature_detected!("avx512f") {
+        // SAFETY: AVX-512F was just detected, `row` holds `length` halves and `out` holds `values`
+        // of them, so every step reads and writes inside both.
+        unsafe { f16_row_to_f32_avx512(row.as_ptr(), out.as_mut_ptr(), values) };
+        return;
+    }
     if values >= 8 && available() && std::is_x86_feature_detected!("f16c") {
-        // SAFETY: AVX2 and F16C were just detected, `row` holds `length` halves and `out` holds
-        // `values` of them, so every step below reads and writes inside both.
-        unsafe {
-            let input = row.as_ptr();
-            let target = out.as_mut_ptr();
-            let mut at = 0;
-            while at + 8 <= values {
-                _mm256_storeu_ps(
-                    target.add(at),
-                    _mm256_cvtph_ps(_mm_loadu_si128(input.add(at * 2).cast())),
-                );
-                at += 8;
-            }
-            while at < values {
-                let low = std::ptr::read_unaligned(input.add(at * 2).cast::<u16>());
-                target.add(at).write(f16_to_f32(low));
-                at += 1;
-            }
-        }
+        // SAFETY: AVX2 and F16C were just detected, with the same extents as above.
+        unsafe { f16_row_to_f32_f16c(row.as_ptr(), out.as_mut_ptr(), values) };
         return;
     }
     for (slot, chunk) in out.iter_mut().zip(row.as_chunks::<2>().0) {
@@ -5626,11 +5427,66 @@ pub(crate) fn f16_row_to_f32(row: &[u8], out: &mut [f32]) {
     }
 }
 
+/// # Safety
+///
+/// AVX-512F, `input` holds `values` halves, `target` holds `values` floats.
+///
+/// The intrinsics live here, under the feature they need: called from a function without it they
+/// are not inlined and every conversion becomes a call.
+#[target_feature(enable = "avx512f")]
+unsafe fn f16_row_to_f32_avx512(input: *const u8, target: *mut f32, values: usize) {
+    // SAFETY: the caller guarantees the feature and the extents.
+    unsafe {
+        let mut at = 0;
+        while at + 16 <= values {
+            _mm512_storeu_ps(
+                target.add(at),
+                _mm512_cvtph_ps(_mm256_loadu_si256(input.add(at * 2).cast())),
+            );
+            at += 16;
+        }
+        while at + 8 <= values {
+            _mm256_storeu_ps(
+                target.add(at),
+                _mm256_cvtph_ps(_mm_loadu_si128(input.add(at * 2).cast())),
+            );
+            at += 8;
+        }
+        while at < values {
+            let low = std::ptr::read_unaligned(input.add(at * 2).cast::<u16>());
+            target.add(at).write(f16_to_f32(low));
+            at += 1;
+        }
+    }
+}
+
+/// # Safety
+///
+/// AVX2 and F16C, with the extents of [`f16_row_to_f32_avx512`].
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn f16_row_to_f32_f16c(input: *const u8, target: *mut f32, values: usize) {
+    // SAFETY: the caller guarantees the features and the extents.
+    unsafe {
+        let mut at = 0;
+        while at + 8 <= values {
+            _mm256_storeu_ps(
+                target.add(at),
+                _mm256_cvtph_ps(_mm_loadu_si128(input.add(at * 2).cast())),
+            );
+            at += 8;
+        }
+        while at < values {
+            let low = std::ptr::read_unaligned(input.add(at * 2).cast::<u16>());
+            target.add(at).write(f16_to_f32(low));
+            at += 1;
+        }
+    }
+}
+
 /// `out[i * stride] = row[i]` read as `f16`: one key row written where a `[dim][rows]` operand
 /// wants it, so a tile of rows becomes the second operand of a score GEMM without a transpose
 /// pass over the tile.
 pub(crate) fn f16_row_to_f32_strided(row: &[u8], out: &mut [f32], stride: usize) {
-    use std::arch::x86_64::{_mm_loadu_si128, _mm256_cvtph_ps, _mm256_storeu_ps};
     let length = row.len() / 2;
     // Every write lands on `out[i * stride]`, so the row fits one value into each stride step: the
     // slot count is the *ceiling* of the length over the stride. Truncating it drops the last dim
@@ -5643,34 +5499,154 @@ pub(crate) fn f16_row_to_f32_strided(row: &[u8], out: &mut [f32], stride: usize)
     if slots >= 8 && available() && std::is_x86_feature_detected!("f16c") {
         // SAFETY: AVX2 and F16C were just detected; `row` holds `length` halves and every write
         // below lands on `out[i * stride]` for `i < slots`, all inside `out`.
-        unsafe {
-            let input = row.as_ptr();
-            let target = out.as_mut_ptr();
-            let mut at = 0;
-            while at + 8 <= slots {
-                // The lane array is a stack local, so the store has to be the unaligned form:
-                // `_mm256_store_ps` faults on it, which is how this kernel first arrived.
-                let mut lanes = [0.0_f32; 8];
-                _mm256_storeu_ps(
-                    lanes.as_mut_ptr(),
-                    _mm256_cvtph_ps(_mm_loadu_si128(input.add(at * 2).cast())),
-                );
-                for (lane, value) in lanes.iter().enumerate() {
-                    target.add((at + lane) * stride).write(*value);
-                }
-                at += 8;
-            }
-            while at < slots {
-                let low = std::ptr::read_unaligned(input.add(at * 2).cast::<u16>());
-                target.add(at * stride).write(f16_to_f32(low));
-                at += 1;
-            }
-        }
+        unsafe { f16_row_to_f32_strided_f16c(row.as_ptr(), out.as_mut_ptr(), stride, slots) };
         return;
     }
     for at in 0..slots {
         let chunk = &row[at * 2..at * 2 + 2];
         out[at * stride] = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+}
+
+/// # Safety
+///
+/// AVX2 and F16C; `input` holds `slots` halves and `target` covers `target[i * stride]` for every
+/// `i < slots`.
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn f16_row_to_f32_strided_f16c(
+    input: *const u8,
+    target: *mut f32,
+    stride: usize,
+    slots: usize,
+) {
+    // SAFETY: the caller guarantees the features and the extents.
+    unsafe {
+        let mut at = 0;
+        while at + 8 <= slots {
+            // The lane array is a stack local, so the store has to be the unaligned form.
+            let mut lanes = [0.0_f32; 8];
+            _mm256_storeu_ps(
+                lanes.as_mut_ptr(),
+                _mm256_cvtph_ps(_mm_loadu_si128(input.add(at * 2).cast())),
+            );
+            for (lane, value) in lanes.iter().enumerate() {
+                target.add((at + lane) * stride).write(*value);
+            }
+            at += 8;
+        }
+        while at < slots {
+            let low = std::ptr::read_unaligned(input.add(at * 2).cast::<u16>());
+            target.add(at * stride).write(f16_to_f32(low));
+            at += 1;
+        }
+    }
+}
+
+/// `out[d * stride + r] = rows[r][d]` read as `f16`, for every row `r` and dimension `d`: a tile of
+/// key rows written as the `[dim][rows]` operand of a score GEMM.
+///
+/// Sixteen rows at a time are converted and transposed in registers (16 loads, one 16 x 16
+/// transpose, 16 vector stores) instead of one scalar store per value, which is what the
+/// per-row [`f16_row_to_f32_strided`] does. The conversion is exact, so the result is the same
+/// floats either way; rows left over after the last full group, and every shape the vector path
+/// does not take (a dimension that is not a multiple of 16, no AVX-512F), go through that per-row
+/// function.
+///
+/// `out` must cover `(dim - 1) * stride + rows.len()` values and `stride` must be at least
+/// `rows.len()`; every row must hold `dim` halves, `dim` being the first row's length.
+pub(crate) fn f16_rows_to_f32_transposed(rows: &[&[u8]], out: &mut [f32], stride: usize) {
+    let Some(first) = rows.first() else {
+        return;
+    };
+    let dim = first.len() / 2;
+    assert!(
+        stride >= rows.len()
+            && rows.iter().all(|row| row.len() >= dim * 2)
+            && out.len() >= (dim.saturating_sub(1)) * stride + rows.len(),
+        "{} rows of {dim} halves into stride {stride} need {} values, got {}",
+        rows.len(),
+        (dim.saturating_sub(1)) * stride + rows.len(),
+        out.len()
+    );
+    let mut done = 0;
+    if dim >= 16 && dim.is_multiple_of(16) && std::is_x86_feature_detected!("avx512f") {
+        while done + 16 <= rows.len() {
+            let pointers: [*const u8; 16] = std::array::from_fn(|at| rows[done + at].as_ptr());
+            // SAFETY: AVX-512F was just detected; each of the 16 rows holds `dim` halves, and the
+            // kernel writes `out[d * stride + done + (0..16)]` for `d < dim`, which the extent
+            // check above covers because `done + 16 <= rows.len()`.
+            unsafe {
+                f16_rows16_transposed_avx512(&pointers, dim, out.as_mut_ptr().add(done), stride);
+            }
+            done += 16;
+        }
+    }
+    for (at, row) in rows.iter().enumerate().skip(done) {
+        f16_row_to_f32_strided(&row[..dim * 2], &mut out[at..], stride);
+    }
+}
+
+/// Transpose of a 16 x 16 block of floats: output `k` holds element `k` of every input row.
+///
+/// # Safety
+///
+/// AVX-512F.
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn transpose16x16_ps(rows: [__m512; 16]) -> [__m512; 16] {
+    let mut paired = [_mm512_setzero_ps(); 16];
+    for at in 0..8 {
+        paired[2 * at] = _mm512_unpacklo_ps(rows[2 * at], rows[2 * at + 1]);
+        paired[2 * at + 1] = _mm512_unpackhi_ps(rows[2 * at], rows[2 * at + 1]);
+    }
+    // After this step each 128-bit lane `l` of `quad[4 * j + c]` is column `4 * l + c` of the
+    // 4 x 4 block made of input rows `4 * j .. 4 * j + 4`.
+    let mut quad = [_mm512_setzero_ps(); 16];
+    for j in 0..4 {
+        quad[4 * j] = _mm512_shuffle_ps::<0x44>(paired[4 * j], paired[4 * j + 2]);
+        quad[4 * j + 1] = _mm512_shuffle_ps::<0xEE>(paired[4 * j], paired[4 * j + 2]);
+        quad[4 * j + 2] = _mm512_shuffle_ps::<0x44>(paired[4 * j + 1], paired[4 * j + 3]);
+        quad[4 * j + 3] = _mm512_shuffle_ps::<0xEE>(paired[4 * j + 1], paired[4 * j + 3]);
+    }
+    let mut out = [_mm512_setzero_ps(); 16];
+    for c in 0..4 {
+        let (a, b, d, e) = (quad[c], quad[4 + c], quad[8 + c], quad[12 + c]);
+        let low_ab = _mm512_shuffle_f32x4::<0x88>(a, b);
+        let high_ab = _mm512_shuffle_f32x4::<0xDD>(a, b);
+        let low_de = _mm512_shuffle_f32x4::<0x88>(d, e);
+        let high_de = _mm512_shuffle_f32x4::<0xDD>(d, e);
+        out[c] = _mm512_shuffle_f32x4::<0x88>(low_ab, low_de);
+        out[8 + c] = _mm512_shuffle_f32x4::<0xDD>(low_ab, low_de);
+        out[4 + c] = _mm512_shuffle_f32x4::<0x88>(high_ab, high_de);
+        out[12 + c] = _mm512_shuffle_f32x4::<0xDD>(high_ab, high_de);
+    }
+    out
+}
+
+/// # Safety
+///
+/// AVX-512F; every pointer in `rows` addresses `dim` halves (`dim` a multiple of 16), and `out`
+/// covers `out[d * stride + (0..16)]` for every `d < dim`.
+#[target_feature(enable = "avx512f")]
+unsafe fn f16_rows16_transposed_avx512(
+    rows: &[*const u8; 16],
+    dim: usize,
+    out: *mut f32,
+    stride: usize,
+) {
+    // SAFETY: the caller guarantees the feature and the extents.
+    unsafe {
+        let mut at = 0;
+        while at < dim {
+            let block: [__m512; 16] = std::array::from_fn(|row| {
+                _mm512_cvtph_ps(_mm256_loadu_si256(rows[row].add(at * 2).cast()))
+            });
+            let transposed = transpose16x16_ps(block);
+            for (offset, vector) in transposed.iter().enumerate() {
+                _mm512_storeu_ps(out.add((at + offset) * stride), *vector);
+            }
+            at += 16;
+        }
     }
 }
 
@@ -5770,6 +5746,52 @@ unsafe fn gemm_avx512(
             let c2 = if rows > 2 { c1.add(c_row) } else { c1 };
             let c3 = if rows > 3 { c2.add(c_row) } else { c2 };
             let mut j = 0;
+            // Two full vectors per row: eight accumulators instead of four, so the fused
+            // multiply-add chains overlap (a chain is four cycles deep and the core can start two a
+            // cycle), and a `k` step loads two weight vectors for eight multiply-adds. Each output
+            // element is still one fused chain in `k` order from its starting value, the same
+            // arithmetic as the single-vector loop below, so the bits do not move.
+            while j + 32 <= n {
+                let mut s0a = _mm512_loadu_ps(c0.add(j));
+                let mut s0b = _mm512_loadu_ps(c0.add(j + 16));
+                let mut s1a = _mm512_loadu_ps(c1.add(j));
+                let mut s1b = _mm512_loadu_ps(c1.add(j + 16));
+                let mut s2a = _mm512_loadu_ps(c2.add(j));
+                let mut s2b = _mm512_loadu_ps(c2.add(j + 16));
+                let mut s3a = _mm512_loadu_ps(c3.add(j));
+                let mut s3b = _mm512_loadu_ps(c3.add(j + 16));
+                for step in 0..k {
+                    let low = _mm512_loadu_ps(bp.add(step * n + j));
+                    let high = _mm512_loadu_ps(bp.add(step * n + j + 16));
+                    let x0 = _mm512_set1_ps(*a0.add(step));
+                    s0a = _mm512_fmadd_ps(x0, low, s0a);
+                    s0b = _mm512_fmadd_ps(x0, high, s0b);
+                    let x1 = _mm512_set1_ps(*a1.add(step));
+                    s1a = _mm512_fmadd_ps(x1, low, s1a);
+                    s1b = _mm512_fmadd_ps(x1, high, s1b);
+                    let x2 = _mm512_set1_ps(*a2.add(step));
+                    s2a = _mm512_fmadd_ps(x2, low, s2a);
+                    s2b = _mm512_fmadd_ps(x2, high, s2b);
+                    let x3 = _mm512_set1_ps(*a3.add(step));
+                    s3a = _mm512_fmadd_ps(x3, low, s3a);
+                    s3b = _mm512_fmadd_ps(x3, high, s3b);
+                }
+                _mm512_storeu_ps(c0.add(j), s0a);
+                _mm512_storeu_ps(c0.add(j + 16), s0b);
+                if rows > 1 {
+                    _mm512_storeu_ps(c1.add(j), s1a);
+                    _mm512_storeu_ps(c1.add(j + 16), s1b);
+                }
+                if rows > 2 {
+                    _mm512_storeu_ps(c2.add(j), s2a);
+                    _mm512_storeu_ps(c2.add(j + 16), s2b);
+                }
+                if rows > 3 {
+                    _mm512_storeu_ps(c3.add(j), s3a);
+                    _mm512_storeu_ps(c3.add(j + 16), s3b);
+                }
+                j += 32;
+            }
             while j < n {
                 let lanes = (n - j).min(16);
                 let mask = if lanes == 16 {
@@ -5809,6 +5831,124 @@ unsafe fn gemm_avx512(
 
 #[cfg(test)]
 mod tests {
+    /// The register-transposed key decode writes exactly the floats the per-row strided store
+    /// writes: every row count around the sixteen-row group (none, one short, exact, one over, a
+    /// full tile), a dimension that takes the vector path (64, 128), one that does not (48), and a
+    /// stride wider than the rows, with the padding left untouched.
+    #[test]
+    fn transposed_key_decode_matches_the_per_row_store_bit_for_bit() {
+        let mut rng = Rng(0x7a_11_5e_ed_00_00_00_01);
+        for dim in [16_usize, 48, 64, 128] {
+            for count in [0_usize, 1, 15, 16, 17, 31, 32, 33, 64] {
+                for stride in [64_usize, 80] {
+                    if count > stride {
+                        continue;
+                    }
+                    let rows: Vec<Vec<u8>> =
+                        (0..count).map(|_| half_row(&mut rng, dim, 4.0).0).collect();
+                    let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+                    let mut expected = vec![f32::from_bits(0x7fc0_1234); dim * stride];
+                    let mut actual = expected.clone();
+                    for (at, row) in rows.iter().enumerate() {
+                        super::f16_row_to_f32_strided(row, &mut expected[at..], stride);
+                    }
+                    super::f16_rows_to_f32_transposed(&refs, &mut actual, stride);
+                    let bits =
+                        |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                    assert!(
+                        bits(&expected) == bits(&actual),
+                        "dim {dim}, {count} rows, stride {stride}: the transposed decode differs"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `gemm` is one fused multiply-add chain per output element, in `k` order from the element's
+    /// starting value, whatever the register tile: held bit for bit against that chain over row
+    /// counts around the four-row block and widths around the one-vector and two-vector blocks.
+    /// This is what lets the attention tile give a position the same bits at any chunk size.
+    #[test]
+    fn gemm_is_the_fused_chain_bit_for_bit() {
+        if !std::is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let mut rng = Rng(0x6e_11_00_00_00_00_0b_01);
+        for m in [1_usize, 2, 3, 4, 5, 6, 7, 8, 13, 32] {
+            for n in [16_usize, 24, 32, 48, 64, 80, 128] {
+                for k in [4_usize, 16, 33, 64, 128] {
+                    let a_row = k + 3;
+                    let c_row = n + 5;
+                    let a: Vec<f32> = (0..m * a_row).map(|_| rng.unit() - 0.5).collect();
+                    let b: Vec<f32> = (0..k * n).map(|_| rng.unit() - 0.5).collect();
+                    let start: Vec<f32> = (0..m * c_row).map(|_| rng.unit() - 0.5).collect();
+                    let mut expected = start.clone();
+                    for i in 0..m {
+                        for j in 0..n {
+                            let mut total = expected[i * c_row + j];
+                            for step in 0..k {
+                                total = a[i * a_row + step].mul_add(b[step * n + j], total);
+                            }
+                            expected[i * c_row + j] = total;
+                        }
+                    }
+                    let mut actual = start;
+                    super::gemm(m, k, n, &a, a_row, &b, &mut actual, c_row);
+                    assert!(
+                        expected
+                            .iter()
+                            .zip(&actual)
+                            .all(|(want, got)| want.to_bits() == got.to_bits()),
+                        "gemm {m}x{k}x{n} differs from the fused chain"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The vector maximum is the scalar fold's value at every length, NaN skipped the same way.
+    #[test]
+    fn max_of_matches_the_scalar_fold() {
+        let mut rng = Rng(0x6e_11_00_00_00_00_0c_01);
+        for length in 0..70_usize {
+            let mut values: Vec<f32> = (0..length).map(|_| (rng.unit() - 0.5) * 30.0).collect();
+            let want = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!(
+                super::max_of(&values).to_bits(),
+                want.to_bits(),
+                "length {length}"
+            );
+            if length > 3 {
+                values[length / 2] = f32::NAN;
+                let want = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                assert_eq!(
+                    super::max_of(&values).to_bits(),
+                    want.to_bits(),
+                    "length {length} with a NaN"
+                );
+            }
+        }
+    }
+
+    /// The AVX-512 and F16C row conversions give the scalar conversion's floats at every length
+    /// around the vector widths.
+    #[test]
+    fn f16_row_conversion_is_exact_at_every_length() {
+        let mut rng = Rng(0x7a_11_5e_ed_00_00_00_02);
+        for length in 0..70_usize {
+            let (row, expected) = half_row(&mut rng, length, 8.0);
+            let mut actual = vec![0.0_f32; length];
+            super::f16_row_to_f32(&row, &mut actual);
+            assert!(
+                expected
+                    .iter()
+                    .zip(&actual)
+                    .all(|(want, got)| want.to_bits() == got.to_bits()),
+                "length {length}: f16_row_to_f32 differs from the scalar conversion"
+            );
+        }
+    }
+
     /// The tiled GEMM against the plain triple loop, over the shapes the attention kernel asks
     /// for: a score tile that lands on the vector width, one that does not, a single row, and the
     /// strided `A` and `C` a head inside a chunk's buffers gives it.
@@ -6531,30 +6671,7 @@ mod tests {
         let sums: [&[f32]; 16] = std::array::from_fn(|e| sums_vec[e].as_slice());
         let mut got = vec![0.0_f32; 16 * rows];
         // SAFETY: whole blocks, VNNI-512 checked above.
-        unsafe {
-            q4k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &sums, &mut got, None, None)
-        };
-        // The live i8 repack is the same nibbles, unpacked once instead of per call: same bits.
-        let mut repacked = vec![0.0_f32; got.len()];
-        let live = pack_q4k_live(&data, stride, rows);
-        unsafe {
-            q4k_matvec_tiled_range::<16>(
-                &data,
-                stride,
-                0,
-                rows,
-                &xs,
-                &sums,
-                &mut repacked,
-                None,
-                Some(&live),
-            )
-        };
-        assert_eq!(
-            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            repacked.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "the Q4_K repack arm is the shipped kernel's bits"
-        );
+        unsafe { q4k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &sums, &mut got, None) };
         let mut totals = [0.0_f32; 16];
         for row in 0..rows {
             let row_bytes = &data[row * stride..(row + 1) * stride];
@@ -6643,9 +6760,7 @@ mod tests {
         let sums: [&[f32]; 16] = std::array::from_fn(|e| sums_vec[e].as_slice());
         let mut got = vec![0.0_f32; 16 * rows];
         // SAFETY: whole blocks, VNNI-512 checked above.
-        unsafe {
-            q4k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &sums, &mut got, None, None)
-        };
+        unsafe { q4k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &sums, &mut got, None) };
         let mut worst_abs = 0.0_f32;
         let mut worst_rel = 0.0_f32;
         let mut sum_rel = 0.0_f64;
@@ -6933,27 +7048,7 @@ mod tests {
         let xs: [&QuantizedX; 16] = std::array::from_fn(|e| &xs_vec[e]);
         let mut got = vec![0.0_f32; 16 * rows];
         // SAFETY: whole blocks, VNNI-512 checked above.
-        unsafe { q6k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &mut got, None, None) };
-        // The live repack is the same codes, unpacked once instead of per call: same bits.
-        let mut repacked = vec![0.0_f32; got.len()];
-        let live = pack_q6k_live(&data, stride, rows);
-        unsafe {
-            q6k_matvec_tiled_range::<16>(
-                &data,
-                stride,
-                0,
-                rows,
-                &xs,
-                &mut repacked,
-                None,
-                Some(&live),
-            )
-        };
-        assert_eq!(
-            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            repacked.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "the repack arm is the shipped kernel's bits"
-        );
+        unsafe { q6k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &mut got, None) };
         let mut totals = [0.0_f32; 16];
         for row in 0..rows {
             let row_bytes = &data[row * stride..(row + 1) * stride];
@@ -9730,243 +9825,6 @@ mod tests {
             probe * 1e3,
             bytes / probe / 1e9,
             real / probe,
-        );
-    }
-
-    /// The repack direction's inner loop: 24 `dpbusd` per row per column against a contiguous `i8`
-    /// weight vector, so the broadcast and the unpack are both gone. Sixteen accumulators stay in
-    /// registers; the lane reduction happens once per row per column.
-    #[target_feature(enable = "avx512vnni,avx512vl,avx2")]
-    unsafe fn repack_ceiling_pass(w: &[i8], a: &[i8], cols: usize, rows: usize, out: &mut [f32]) {
-        // SAFETY: `w` is rows*cols and `a` is 16*cols, and the caller checked the CPU.
-        unsafe {
-            use std::arch::x86_64::{
-                _mm_add_epi32, _mm_cvtsi128_si32, _mm256_castsi256_si128, _mm256_extracti128_si256,
-                _mm256_hadd_epi32, _mm512_castsi512_si256, _mm512_extracti64x4_epi64,
-            };
-            let groups = cols / 64;
-            for r in 0..rows {
-                let wr = w.as_ptr().add(r * cols);
-                let mut acc = [_mm512_setzero_si512(); 16];
-                for g in 0..groups {
-                    let wv = _mm512_loadu_si512(wr.add(g * 64) as *const __m512i);
-                    for (c, slot) in acc.iter_mut().enumerate() {
-                        let av =
-                            _mm512_loadu_si512(a.as_ptr().add(c * cols + g * 64) as *const __m512i);
-                        *slot = _mm512_dpbusd_epi32(*slot, wv, av);
-                    }
-                }
-                for (c, slot) in acc.iter().enumerate() {
-                    // 16 lanes to one value: the reduce a repacked kernel pays once per row.
-                    let pair = _mm256_add_epi32(
-                        _mm512_castsi512_si256(*slot),
-                        _mm512_extracti64x4_epi64(*slot, 1),
-                    );
-                    let quad = _mm256_hadd_epi32(pair, pair);
-                    let octet = _mm256_hadd_epi32(quad, quad);
-                    let halves = _mm_add_epi32(
-                        _mm256_castsi256_si128(octet),
-                        _mm256_extracti128_si256(octet, 1),
-                    );
-                    out[r * 16 + c] = _mm_cvtsi128_si32(halves) as f32;
-                }
-            }
-        }
-    }
-
-    /// The other end of the weight-load share: `dpbusd` with no unpack and no broadcast, i.e. a
-    /// 64-byte row-contiguous `i8` weight load against a 64-byte activation load, sixteen columns per
-    /// row. This is the layout a load-time repack would produce; it is a ceiling for that direction,
-    /// not a kernel anything calls.
-    #[test]
-    #[ignore = "measurement, not a correctness check"]
-    fn bench_q6k_repack_ceiling() {
-        if !vnni512_available() {
-            return;
-        }
-        let (rows, cols) = (512usize, 1536usize);
-        let mut rng = Rng(0x0dd6_ba11_0000_0006);
-        let weights: Vec<i8> = (0..rows * cols)
-            .map(|_| (rng.unit() * 15.0) as i8)
-            .collect();
-        let acts: Vec<i8> = (0..16 * cols).map(|_| (rng.unit() * 15.0) as i8).collect();
-        let mut packed_out = vec![0.0_f32; rows * 16];
-        let mut best_packed = f64::INFINITY;
-        for _ in 0..3 {
-            let start = std::time::Instant::now();
-            unsafe { repack_ceiling_pass(&weights, &acts, cols, rows, &mut packed_out) };
-            std::hint::black_box(&packed_out);
-            best_packed = best_packed.min(start.elapsed().as_secs_f64());
-        }
-        // The shipped kernel over the same row count, from blocks of the shape it reads.
-        let blocks = cols / 256;
-        let stride = blocks * 210;
-        let row = q6k_row(&mut rng, blocks);
-        let data: Vec<u8> = (0..rows).flat_map(|_| row.clone()).collect();
-        let source: Vec<Vec<f32>> = (0..16)
-            .map(|_| (0..cols).map(|_| rng.unit()).collect())
-            .collect();
-        let xs_vec: Vec<QuantizedX> = source.iter().map(|x| QuantizedX::new(x)).collect();
-        let xs: [&QuantizedX; 16] = std::array::from_fn(|e| &xs_vec[e]);
-        let mut out = vec![0.0_f32; 16 * rows];
-        let mut best_real = f64::INFINITY;
-        for _ in 0..3 {
-            let start = std::time::Instant::now();
-            for _ in 0..8 {
-                try_q6k_matvec_tiled_range(&data, stride, 0, rows, &xs, &mut out, None);
-            }
-            std::hint::black_box(&out);
-            best_real = best_real.min(start.elapsed().as_secs_f64() / 8.0);
-        }
-        println!(
-            "q6k repack ceiling {rows}x{cols} x16 ({} MB): packed {:>7.3} ms ({:.1} ns/row) | \
-             shipped {:>7.3} ms ({:.1} ns/row) | {:.2}x",
-            (rows * cols + 16 * cols) as f64 / 1e6,
-            best_packed * 1e3,
-            best_packed * 1e9 / rows as f64,
-            best_real * 1e3,
-            best_real * 1e9 / rows as f64,
-            best_real / best_packed,
-        );
-    }
-
-    /// The same four arms at three working sets, so a share that is instruction issue stays put and a
-    /// share that is DRAM traffic shrinks once the rows fit in L2/L3. `rows * stride` is printed so the
-    /// set size is on the line.
-    #[test]
-    #[ignore = "measurement, not a correctness check"]
-    fn bench_q6k_working_set_probe() {
-        use std::sync::atomic::Ordering;
-        if !vnni512_available() {
-            return;
-        }
-        fn timed(
-            data: &[u8],
-            stride: usize,
-            count: usize,
-            xs: &[&QuantizedX; 16],
-            out: &mut [f32],
-            calls: usize,
-        ) -> f64 {
-            let mut best = f64::INFINITY;
-            for _ in 0..3 {
-                let start = std::time::Instant::now();
-                for _ in 0..calls {
-                    try_q6k_matvec_tiled_range(data, stride, 0, count, xs, out, None);
-                }
-                std::hint::black_box(&out);
-                best = best.min(start.elapsed().as_secs_f64() / calls as f64);
-            }
-            best
-        }
-        let cols = 1536usize;
-        let blocks = cols / 256;
-        let stride = blocks * 210;
-        for (rows, calls) in [(256usize, 64usize), (1024, 16), (8960, 2)] {
-            let mut rng = Rng(0x0dd6_ba11_0000_0005);
-            let row = q6k_row(&mut rng, blocks);
-            let data: Vec<u8> = (0..rows).flat_map(|_| row.clone()).collect();
-            let count = rows;
-            let source: Vec<Vec<f32>> = (0..16)
-                .map(|_| (0..cols).map(|_| rng.unit()).collect())
-                .collect();
-            let xs_vec: Vec<QuantizedX> = source.iter().map(|x| QuantizedX::new(x)).collect();
-            let xs: [&QuantizedX; 16] = std::array::from_fn(|e| &xs_vec[e]);
-            let mut out = vec![0.0_f32; 16 * count];
-            let arm = |out: &mut [f32]| -> f64 { timed(&data, stride, count, &xs, out, calls) };
-            NO_WEIGHT_PROBE.store(false, Ordering::Relaxed);
-            NO_UNPACK_PROBE.store(false, Ordering::Relaxed);
-            NO_EPI_PROBE.store(false, Ordering::Relaxed);
-            let real = arm(&mut out);
-            NO_UNPACK_PROBE.store(true, Ordering::Relaxed);
-            let no_unpack = arm(&mut out);
-            NO_UNPACK_PROBE.store(false, Ordering::Relaxed);
-            NO_EPI_PROBE.store(true, Ordering::Relaxed);
-            let no_epi = arm(&mut out);
-            NO_EPI_PROBE.store(false, Ordering::Relaxed);
-            NO_WEIGHT_PROBE.store(true, Ordering::Relaxed);
-            let no_weight = arm(&mut out);
-            NO_UNPACK_PROBE.store(true, Ordering::Relaxed);
-            NO_EPI_PROBE.store(true, Ordering::Relaxed);
-            let all = arm(&mut out);
-            NO_WEIGHT_PROBE.store(false, Ordering::Relaxed);
-            NO_UNPACK_PROBE.store(false, Ordering::Relaxed);
-            NO_EPI_PROBE.store(false, Ordering::Relaxed);
-            let mb = (rows * stride) as f64 / 1e6;
-            println!(
-                "q6k set {mb:>6.2} MB: real {:>7.3} ms | unpack {:>5.1}% | epi {:>5.1}% | \
-                 weight {:>5.1}% | all {:>5.1}%",
-                real * 1e3,
-                (1.0 - no_unpack / real) * 100.0,
-                (1.0 - no_epi / real) * 100.0,
-                (1.0 - no_weight / real) * 100.0,
-                (1.0 - all / real) * 100.0,
-            );
-        }
-    }
-
-    /// The third share of the Q6_K tiled band: the same kernel with the per-`dpbusd` scalar weight
-    /// load and broadcast replaced by a constant. Together with the unpack and epilogue probes this
-    /// splits the band into walk+dot, unpack, epilogue and these two instructions per `dpbusd`.
-    #[test]
-    #[ignore = "measurement, not a correctness check"]
-    fn bench_q6k_weight_probe() {
-        use std::sync::atomic::Ordering;
-        if !vnni512_available() {
-            return;
-        }
-        let mut rng = Rng(0x0dd6_ba11_0000_0004);
-        let (rows, cols, copies) = (8960usize, 1536usize, 8usize);
-        let blocks = cols / 256;
-        let stride = blocks * 210;
-        let row = q6k_row(&mut rng, blocks);
-        let data: Vec<u8> = (0..rows * copies).flat_map(|_| row.clone()).collect();
-        let count = rows * copies;
-        let source: Vec<Vec<f32>> = (0..16)
-            .map(|_| (0..cols).map(|_| rng.unit()).collect())
-            .collect();
-        let xs_vec: Vec<QuantizedX> = source.iter().map(|x| QuantizedX::new(x)).collect();
-        let xs: [&QuantizedX; 16] = std::array::from_fn(|e| &xs_vec[e]);
-        let mut out = vec![0.0_f32; 16 * count];
-        fn timed(
-            data: &[u8],
-            stride: usize,
-            count: usize,
-            xs: &[&QuantizedX; 16],
-            out: &mut [f32],
-        ) -> f64 {
-            let mut best = f64::INFINITY;
-            for _ in 0..3 {
-                let start = std::time::Instant::now();
-                try_q6k_matvec_tiled_range(data, stride, 0, count, xs, out, None);
-                std::hint::black_box(&out);
-                best = best.min(start.elapsed().as_secs_f64());
-            }
-            best
-        }
-        let (mut real, mut probe) = (f64::INFINITY, f64::INFINITY);
-        for _ in 0..2 {
-            NO_WEIGHT_PROBE.store(false, Ordering::Relaxed);
-            real = real.min(timed(&data, stride, count, &xs, &mut out));
-            NO_WEIGHT_PROBE.store(true, Ordering::Relaxed);
-            probe = probe.min(timed(&data, stride, count, &xs, &mut out));
-        }
-        // All three removed at once: if the shares were additive, this is the sum's prediction.
-        NO_WEIGHT_PROBE.store(true, Ordering::Relaxed);
-        NO_UNPACK_PROBE.store(true, Ordering::Relaxed);
-        NO_EPI_PROBE.store(true, Ordering::Relaxed);
-        let all = timed(&data, stride, count, &xs, &mut out);
-        NO_WEIGHT_PROBE.store(false, Ordering::Relaxed);
-        NO_UNPACK_PROBE.store(false, Ordering::Relaxed);
-        NO_EPI_PROBE.store(false, Ordering::Relaxed);
-        println!(
-            "q6k weight probe {rows}x{cols} x16 x{copies}: real {:>7.1} ms | \
-             no-weight {:>7.1} ms | {:.3}x | all three off {:>7.1} ms | {:.3}x",
-            real * 1e3,
-            probe * 1e3,
-            real / probe,
-            all * 1e3,
-            real / all,
         );
     }
 
