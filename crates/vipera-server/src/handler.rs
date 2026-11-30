@@ -1257,16 +1257,27 @@ fn chunk(
 }
 
 /// One streaming token's logprob entry, shaped like an entry of the non-streaming array.
+/// Non-finite values become `null`, as in `logprobs_json`: `NaN`/`inf` is not valid JSON.
 fn stream_logprob_json(
     tokenizer: &Tokenizer,
     delta: &str,
     logprob: f32,
     top: &[(u32, f32)],
 ) -> String {
+    let logprob = if logprob.is_finite() {
+        format!("{logprob}")
+    } else {
+        "null".to_owned()
+    };
     let mut alternatives = String::new();
     for (id, probability) in top {
         let Ok(token_text) = tokenizer.decode(&[*id]) else {
             continue;
+        };
+        let probability = if probability.is_finite() {
+            format!("{probability}")
+        } else {
+            "null".to_owned()
         };
         if !alternatives.is_empty() {
             alternatives.push(',');
@@ -1417,6 +1428,7 @@ fn completion_logprob_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vipera_core::gguf::GgufFile;
 
     #[test]
     fn a_completion_chunk_can_carry_legacy_logprobs() {
@@ -1553,6 +1565,57 @@ mod tests {
                 .and_then(Json::as_str),
             Some("stop")
         );
+    }
+
+    #[test]
+    fn streaming_logprob_frames_stay_valid_json_with_non_finite_logits() {
+        // Minimal GGUF: zero tensors and one metadata key holding a two-token vocabulary.
+        let mut fixture = Vec::new();
+        fixture.extend_from_slice(b"GGUF");
+        fixture.extend_from_slice(&3u32.to_le_bytes());
+        fixture.extend_from_slice(&0u64.to_le_bytes()); // tensor count
+        fixture.extend_from_slice(&1u64.to_le_bytes()); // metadata count
+        let key = "tokenizer.ggml.tokens";
+        fixture.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        fixture.extend_from_slice(key.as_bytes());
+        fixture.extend_from_slice(&9u32.to_le_bytes()); // array
+        fixture.extend_from_slice(&8u32.to_le_bytes()); // string elements
+        fixture.extend_from_slice(&2u64.to_le_bytes());
+        for token in ["ok", "alt"] {
+            fixture.extend_from_slice(&(token.len() as u64).to_le_bytes());
+            fixture.extend_from_slice(token.as_bytes());
+        }
+        let file = GgufFile::parse(&fixture).expect("fixture parses");
+        let tokenizer = Tokenizer::from_gguf(&file).expect("vocabulary loads");
+
+        let entry = stream_logprob_json(
+            &tokenizer,
+            "ok",
+            f32::NAN,
+            &[(1, f32::INFINITY), (0, -0.5), (1, f32::NEG_INFINITY)],
+        );
+        let frame = chunk("chatcmpl-1", 42, "qwen2", Some("ok"), None, Some(&entry));
+        assert!(!frame.contains("NaN"), "{frame}");
+        assert!(!frame.contains("inf"), "{frame}");
+        let parsed = Json::parse(&frame).expect("frame is valid JSON");
+        let content = parsed
+            .get("choices")
+            .and_then(Json::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("logprobs"))
+            .and_then(|logprobs| logprobs.get("content"))
+            .and_then(Json::as_array)
+            .expect("one logprob entry");
+        assert_eq!(content.len(), 1);
+        assert!(matches!(content[0].get("logprob"), Some(Json::Null)));
+        let top = content[0]
+            .get("top_logprobs")
+            .and_then(Json::as_array)
+            .expect("top logprobs");
+        assert_eq!(top.len(), 3);
+        assert!(matches!(top[0].get("logprob"), Some(Json::Null)));
+        assert_eq!(top[1].get("logprob").and_then(Json::as_f64), Some(-0.5));
+        assert!(matches!(top[2].get("logprob"), Some(Json::Null)));
     }
 
     #[test]
