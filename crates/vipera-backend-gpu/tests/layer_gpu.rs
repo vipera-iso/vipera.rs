@@ -1,24 +1,18 @@
 //! One decoder layer, all of it on the device, timed against the CPU's share of a decode step.
+//! Without a device or a model the test prints why it is skipping; `VIPERA_REQUIRE_GPU=1` turns
+//! either missing precondition into a failure.
 //!
 //! ```text
 //! VIPERA_TEST_MODEL=~/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf \
 //!   cargo test -p vipera-backend-gpu --release --test layer_gpu -- --ignored --nocapture
 //! ```
 
+mod common;
+
 use std::time::Instant;
 
-use vipera_backend_gpu::Device;
 use vipera_backend_gpu::layer::{GpuLayer, LayerShape, LayerWeights, Packed, force_split};
 use vipera_core::gguf::{GgmlType, GgufFile, Value};
-
-fn model_path() -> String {
-    std::env::var("VIPERA_TEST_MODEL").unwrap_or_else(|_| {
-        format!(
-            "{}/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-            std::env::var("HOME").unwrap_or_default()
-        )
-    })
-}
 
 fn f32s(file: &GgufFile, bytes: &[u8], name: &str) -> Vec<f32> {
     let info = file
@@ -102,18 +96,10 @@ fn meta_f32(file: &GgufFile, key: &str, fallback: f32) -> f32 {
 #[test]
 #[ignore = "needs a CUDA device and a model"]
 fn one_layer_on_the_gpu() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
-    };
-    let path = model_path();
-    let Ok(bytes) = std::fs::read(&path) else {
-        eprintln!("skipped: no model; set VIPERA_TEST_MODEL");
+    let Some((device, path)) = common::preflight("one_layer_on_the_gpu", true) else {
         return;
     };
+    let bytes = std::fs::read(&path).expect("model bytes");
     let file = GgufFile::parse(&bytes).expect("gguf");
     let arch = file
         .metadata
@@ -226,18 +212,11 @@ fn one_layer_on_the_gpu() {
 #[test]
 #[ignore = "needs a CUDA device and a model"]
 fn the_split_arm_preserves_a_real_layer() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
-    };
-    let path = model_path();
-    let Ok(bytes) = std::fs::read(&path) else {
-        eprintln!("skipped: no model; set VIPERA_TEST_MODEL");
+    let Some((device, path)) = common::preflight("the_split_arm_preserves_a_real_layer", true)
+    else {
         return;
     };
+    let bytes = std::fs::read(&path).expect("model bytes");
     let file = GgufFile::parse(&bytes).expect("gguf");
     let arch = file
         .metadata
