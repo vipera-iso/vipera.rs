@@ -9472,6 +9472,103 @@ mod tests {
         );
     }
 
+    /// The repack direction's inner loop: 24 `dpbusd` per row per column against a contiguous `i8`
+    /// weight vector, so the broadcast and the unpack are both gone. Sixteen accumulators stay in
+    /// registers; the lane reduction happens once per row per column.
+    #[target_feature(enable = "avx512vnni,avx512vl,avx2")]
+    unsafe fn repack_ceiling_pass(w: &[i8], a: &[i8], cols: usize, rows: usize, out: &mut [f32]) {
+        // SAFETY: `w` is rows*cols and `a` is 16*cols, and the caller checked the CPU.
+        unsafe {
+            use std::arch::x86_64::{
+                _mm_add_epi32, _mm_cvtsi128_si32, _mm256_castsi256_si128, _mm256_extracti128_si256,
+                _mm256_hadd_epi32, _mm512_castsi512_si256, _mm512_extracti64x4_epi64,
+            };
+            let groups = cols / 64;
+            for r in 0..rows {
+                let wr = w.as_ptr().add(r * cols);
+                let mut acc = [_mm512_setzero_si512(); 16];
+                for g in 0..groups {
+                    let wv = _mm512_loadu_si512(wr.add(g * 64) as *const __m512i);
+                    for (c, slot) in acc.iter_mut().enumerate() {
+                        let av =
+                            _mm512_loadu_si512(a.as_ptr().add(c * cols + g * 64) as *const __m512i);
+                        *slot = _mm512_dpbusd_epi32(*slot, wv, av);
+                    }
+                }
+                for (c, slot) in acc.iter().enumerate() {
+                    // 16 lanes to one value: the reduce a repacked kernel pays once per row.
+                    let pair = _mm256_add_epi32(
+                        _mm512_castsi512_si256(*slot),
+                        _mm512_extracti64x4_epi64(*slot, 1),
+                    );
+                    let quad = _mm256_hadd_epi32(pair, pair);
+                    let octet = _mm256_hadd_epi32(quad, quad);
+                    let halves = _mm_add_epi32(
+                        _mm256_castsi256_si128(octet),
+                        _mm256_extracti128_si256(octet, 1),
+                    );
+                    out[r * 16 + c] = _mm_cvtsi128_si32(halves) as f32;
+                }
+            }
+        }
+    }
+
+    /// The other end of the weight-load share: `dpbusd` with no unpack and no broadcast, i.e. a
+    /// 64-byte row-contiguous `i8` weight load against a 64-byte activation load, sixteen columns per
+    /// row. This is the layout a load-time repack would produce; it is a ceiling for that direction,
+    /// not a kernel anything calls.
+    #[test]
+    #[ignore = "measurement, not a correctness check"]
+    fn bench_q6k_repack_ceiling() {
+        if !vnni512_available() {
+            return;
+        }
+        let (rows, cols) = (512usize, 1536usize);
+        let mut rng = Rng(0x0dd6_ba11_0000_0006);
+        let weights: Vec<i8> = (0..rows * cols)
+            .map(|_| (rng.unit() * 15.0) as i8)
+            .collect();
+        let acts: Vec<i8> = (0..16 * cols).map(|_| (rng.unit() * 15.0) as i8).collect();
+        let mut packed_out = vec![0.0_f32; rows * 16];
+        let mut best_packed = f64::INFINITY;
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            unsafe { repack_ceiling_pass(&weights, &acts, cols, rows, &mut packed_out) };
+            std::hint::black_box(&packed_out);
+            best_packed = best_packed.min(start.elapsed().as_secs_f64());
+        }
+        // The shipped kernel over the same row count, from blocks of the shape it reads.
+        let blocks = cols / 256;
+        let stride = blocks * 210;
+        let row = q6k_row(&mut rng, blocks);
+        let data: Vec<u8> = (0..rows).flat_map(|_| row.clone()).collect();
+        let source: Vec<Vec<f32>> = (0..16)
+            .map(|_| (0..cols).map(|_| rng.unit()).collect())
+            .collect();
+        let xs_vec: Vec<QuantizedX> = source.iter().map(|x| QuantizedX::new(x)).collect();
+        let xs: [&QuantizedX; 16] = std::array::from_fn(|e| &xs_vec[e]);
+        let mut out = vec![0.0_f32; 16 * rows];
+        let mut best_real = f64::INFINITY;
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            for _ in 0..8 {
+                try_q6k_matvec_tiled_range(&data, stride, 0, rows, &xs, &mut out, None);
+            }
+            std::hint::black_box(&out);
+            best_real = best_real.min(start.elapsed().as_secs_f64() / 8.0);
+        }
+        println!(
+            "q6k repack ceiling {rows}x{cols} x16 ({} MB): packed {:>7.3} ms ({:.1} ns/row) | \
+             shipped {:>7.3} ms ({:.1} ns/row) | {:.2}x",
+            (rows * cols + 16 * cols) as f64 / 1e6,
+            best_packed * 1e3,
+            best_packed * 1e9 / rows as f64,
+            best_real * 1e3,
+            best_real * 1e9 / rows as f64,
+            best_real / best_packed,
+        );
+    }
+
     /// The same four arms at three working sets, so a share that is instruction issue stays put and a
     /// share that is DRAM traffic shrinks once the rows fit in L2/L3. `rows * stride` is printed so the
     /// set size is on the line.
@@ -9501,7 +9598,7 @@ mod tests {
             }
             best
         }
-        let (cols, copies) = (1536usize, 8usize);
+        let cols = 1536usize;
         let blocks = cols / 256;
         let stride = blocks * 210;
         for (rows, calls) in [(256usize, 64usize), (1024, 16), (8960, 2)] {

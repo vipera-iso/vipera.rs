@@ -6247,3 +6247,25 @@ The shares are flat across a 35x working-set change, so the 43-45% is **instruct
 taken at 90 MB (8 copies), where DRAM stalls diluted the shares; in cache they are 51-54%, i.e. a
 ~2.1x ceiling for all three, not 1.8x. The weight load + broadcast stays the largest single item at
 every size (22-26%), which is the same instruction pair the Q4_K repack row priced at +29-56%.
+
+## The other end of the Q6_K weight share: repacked `i8` rows are 2.46x — 2026-11-30
+
+`bench_q6k_repack_ceiling`, branch `perf/q6k-l2-probe`. Two inner loops over the same 512x1536 x16 work
+(384 `dpbusd` per row on both sides, 16 registers of accumulators, 3 rounds, 8 calls per round):
+
+| loop | ns/row | cycles per `dpbusd` |
+|---|---:|---:|
+| shipped tile: 210-byte block, 6-bit unpack, 4-byte load + `vpbroadcastd` per `dpbusd` | 281.6 / 282.4 / 284.3 | ~2.5 |
+| repacked: 64-byte row-contiguous `i8` weight load against a 64-byte activation load | 114.4 / 114.7 / 115.5 | ~1.04 |
+
+**2.46x**, stable across three runs, at 0.81 MB (L2). The repacked loop sits at ~1 `dpbusd`/cycle, i.e.
+the machine's issue limit for `vpdpbusd`, and pays one 16-lane reduce per row per column.
+
+Read it as a ceiling, not a forecast. The repacked loop has no scales and no unpack in it: a real port
+still needs the Q6_K per-(row, 16-group) coefficient applied somewhere, and the last section priced
+the epilogue at 17-20%. Even so, this is the largest single lever the split probes found, it is the
+same shape llama.cpp's repacked blocks use, and it is what CONSTRAINTS §Rejected's Q4_K repack row
+already points at — for Q4_K the equivalent pair was priced at +29-56%, here the whole restructure is
+worth up to 2.46x. The cost is the same as ADR-008's: 256 bytes of repacked `i8` per 210-byte block,
+1.22x the bytes, traded against a streaming budget that matters for Q4_K's 1112 M parameters but not
+for Q6_K's 198 M.
