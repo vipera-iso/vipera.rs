@@ -2464,6 +2464,12 @@ const MAX_SHARED_GROUP: usize = 16;
 /// accurately approximate full attention"). Off unless `VIPERA_KV_REFINEKV` is set to `1`,
 /// `true`, `on` or `yes`. Read once.
 fn kv_refinekv_enabled() -> bool {
+    #[cfg(test)]
+    match BENCH_KV_REFINEKV.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("VIPERA_KV_REFINEKV").is_ok_and(|value| {
@@ -2473,6 +2479,33 @@ fn kv_refinekv_enabled() -> bool {
             )
         })
     })
+}
+
+/// What a test forces [`kv_refinekv_enabled`] to: `0` leaves the environment in charge, `1`
+/// forces it off and `2` on. Like [`force_prefill_sparse`], it lets one process check both arms.
+#[cfg(test)]
+static BENCH_KV_REFINEKV: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+fn force_kv_refinekv(enabled: Option<bool>) {
+    let bits = match enabled {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    BENCH_KV_REFINEKV.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The failure when a kernel that cannot select rows is asked to honour RefineKV.
+///
+/// The selection lives in [`attention_streaming_heads`] only. Every other kernel would return a
+/// dense result that looks like the switch took effect, so the dispatch names the conflict
+/// instead of silently ignoring it.
+fn refinekv_conflict(kernel: &str) -> ViperaError {
+    ViperaError::unsupported(format!(
+        "VIPERA_KV_REFINEKV is not implemented by the {kernel} attention kernel; \
+         disable it or use the streaming kernel"
+    ))
 }
 
 /// The per-head selection budget of the RefineKV port, read from `VIPERA_KV_REFINEKV_N`.
@@ -5083,6 +5116,9 @@ fn attend_entries(
     // changes which rows are folded, not how a shared walk is grouped, so a tile cannot stand in
     // for it. With the tile first, F16 + the default q-block switch made this switch unreachable.
     if entries > 1 && prefill_sparse_enabled() {
+        if kv_refinekv_enabled() {
+            return Err(refinekv_conflict("prefill-sparse"));
+        }
         return attend_rows_sparse(q, kv, positions, layer, shape, out);
     }
     // A prompt chunk asks the same history once per token, with consecutive positions and one KV
@@ -5102,6 +5138,9 @@ fn attend_entries(
         && attention_window().is_none()
         && attention_qblock_enabled()
     {
+        if kv_refinekv_enabled() {
+            return Err(refinekv_conflict("q-block tile"));
+        }
         return attend_runs(q, kv, positions, layer, shape, out);
     }
     // Only the entries are split. Splitting a single entry's heads was measured too: at ctx 1024 a
@@ -5124,6 +5163,9 @@ fn attend_entries(
         && let Some((window, sinks)) = attention_window()
         && positions[0] > window.saturating_add(sinks)
     {
+        if kv_refinekv_enabled() {
+            return Err(refinekv_conflict("chunked window"));
+        }
         let sinks_end = sinks.min(positions[0]);
         let window_start = positions[0].saturating_sub(window).max(sinks_end);
         let kept = sinks_end + (positions[0] - window_start);
@@ -5157,6 +5199,9 @@ fn attend_entries(
         && attention_window().is_none()
         && !quant::exact_dot_requested()
     {
+        if kv_refinekv_enabled() {
+            return Err(refinekv_conflict("KV split"));
+        }
         let threads = quant::max_threads().min(physical_cores());
         let workers =
             attention_workers(threads, threads.max(1), switches.workers).min(positions[0].max(1));
@@ -5516,6 +5561,9 @@ fn attend_entry(call: AttentionCall<'_, '_>, scratch: &mut AttnScratch) -> Resul
     if let Some((window, sinks)) = attention_window()
         && call.positions > window.saturating_add(sinks)
     {
+        if kv_refinekv_enabled() {
+            return Err(refinekv_conflict("window"));
+        }
         return attention_window_heads(
             call.q,
             call.kv,
@@ -5530,6 +5578,11 @@ fn attend_entry(call: AttentionCall<'_, '_>, scratch: &mut AttnScratch) -> Resul
             scratch,
             call.out,
         );
+    }
+    // Below the streaming threshold the buffered oracle scores every row and has no selection
+    // step; it cannot honour the switch either.
+    if kv_refinekv_enabled() && call.positions < STREAMING_MIN_POSITIONS {
+        return Err(refinekv_conflict("buffered"));
     }
     algorithm_for(call.positions).attend(call, scratch)
 }
@@ -8351,6 +8404,159 @@ mod tests {
         assert!(
             dense.iter().any(|value| *value > 0.0),
             "the dense path must see the rows the selection drops"
+        );
+    }
+
+    /// RefineKV's top-N selection lives only in the streaming kernel. With the default q-block
+    /// tile on, the switch used to be silently ignored and the tile returned its dense answer. The
+    /// dispatch now refuses that combination with a typed, named error; with the switch off the
+    /// tile is still reached and still computes the same bits as a direct call.
+    #[test]
+    fn refinekv_on_the_tiled_path_is_rejected_by_name() {
+        let shape = AttnShape {
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 32,
+        };
+        let width = shape.kv_heads * shape.head_dim;
+        let query = shape.heads * shape.head_dim;
+        let row = KvLayout::F16.bytes_per_row(width);
+        let bytes_per_token = 2 * row;
+        let tokens_per_block = 16;
+        let last = 8usize;
+        let table: Vec<u32> = (0..last.div_ceil(tokens_per_block) as u32).collect();
+        let mut storage = vec![0u8; table.len() * tokens_per_block * bytes_per_token];
+        let k = vec![0.1_f32; width];
+        let v = vec![0.2_f32; width];
+        {
+            let mut kv = KvView {
+                storage: &mut storage,
+                table: &table,
+                tokens_per_block,
+                bytes_per_token,
+                layout: KvLayout::F16,
+            };
+            for position in 0..last {
+                kv.write(position, 0, shape, &k, &v).expect("write K/V");
+            }
+        }
+        let kv = KvView {
+            storage: &mut storage,
+            table: &table,
+            tokens_per_block,
+            bytes_per_token,
+            layout: KvLayout::F16,
+        };
+        let read = KvRead::of(&kv);
+        let views = std::slice::from_ref(&read);
+        let positions = [last];
+        let q = vec![0.3_f32; query];
+        let mut refused = vec![0.0_f32; query];
+        let mut off = vec![0.0_f32; query];
+        let mut direct = vec![0.0_f32; query];
+
+        pin_attention_qblock(Some(true));
+        force_kv_refinekv(Some(true));
+        let error = attend_entries(
+            &q,
+            views,
+            &positions,
+            0,
+            shape,
+            &mut AttnScratch::default(),
+            &mut refused,
+        )
+        .expect_err("the tiled kernel cannot select rows");
+        force_kv_refinekv(Some(false));
+        attend_entries(
+            &q,
+            views,
+            &positions,
+            0,
+            shape,
+            &mut AttnScratch::default(),
+            &mut off,
+        )
+        .expect("the tile with RefineKV off");
+        attend_runs(&q, views, &positions, 0, shape, &mut direct).expect("the tiled kernel");
+        force_kv_refinekv(None);
+        pin_attention_qblock(None);
+
+        assert!(
+            matches!(error, ViperaError::Unsupported { .. }),
+            "expected a typed unsupported error, got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("VIPERA_KV_REFINEKV") && message.contains("q-block tile"),
+            "the error must name the switch and the conflicting kernel: {message}"
+        );
+        assert_eq!(
+            bits_of(&off),
+            bits_of(&direct),
+            "turning RefineKV off must leave the tiled path unchanged"
+        );
+    }
+
+    /// The KV-split chunked kernel has no selection pass either: with both switches on, the caller
+    /// gets a typed error naming the split instead of a dense answer that looks like the switch
+    /// worked.
+    #[test]
+    fn refinekv_on_the_kv_split_path_is_rejected_by_name() {
+        let shape = AttnShape {
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 32,
+        };
+        let width = shape.kv_heads * shape.head_dim;
+        let row = KvLayout::F16.bytes_per_row(width);
+        let bytes_per_token = 2 * row;
+        let tokens_per_block = 16;
+        // heads * positions is above PARALLEL_ATTENTION_MIN, so the split branch is the one that
+        // would take over. The dispatch rejects before reading any K/V byte.
+        let positions_count = 4096usize;
+        let table: Vec<u32> = (0..positions_count.div_ceil(tokens_per_block) as u32).collect();
+        let mut storage = vec![0u8; table.len() * tokens_per_block * bytes_per_token];
+        let kv = KvView {
+            storage: &mut storage,
+            table: &table,
+            tokens_per_block,
+            bytes_per_token,
+            layout: KvLayout::F16,
+        };
+        let read = KvRead::of(&kv);
+        let q = vec![0.0_f32; shape.heads * shape.head_dim];
+        let mut out = vec![0.0_f32; q.len()];
+
+        pin_attention_qblock(Some(false));
+        force_kv_refinekv(Some(true));
+        force_switches(AttentionSwitches {
+            split_heads: false,
+            kv_split: true,
+            order: RowOrder::TokenMajor,
+            workers: None,
+        });
+        let error = attend_entries(
+            &q,
+            std::slice::from_ref(&read),
+            &[positions_count],
+            0,
+            shape,
+            &mut AttnScratch::default(),
+            &mut out,
+        )
+        .expect_err("the KV-split kernel cannot select rows");
+        clear_forced_switches();
+        force_kv_refinekv(None);
+        pin_attention_qblock(None);
+
+        assert!(
+            matches!(error, ViperaError::Unsupported { .. }),
+            "expected a typed unsupported error, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("KV split"),
+            "the error must name the conflicting switch: {error}"
         );
     }
 
