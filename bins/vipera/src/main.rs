@@ -46,7 +46,7 @@ USAGE:
                   [--repetition-penalty F] [--recent IDS] [--json]
     vipera verify <model.gguf> [--ctx N] [--kv-type f16|q8_0|q4_0] [--cpu] [--json]
     vipera generate <model.gguf> --prompt TEXT [--chat] [--system TEXT] [--max-tokens N]
-                    [--ctx N] [--kv-type f16|q8_0] [--backend cpu|cuda]
+                    [--ctx N] [--kv-type f16|q8_0|q4_0] [--backend cpu|cuda]
                     [--temperature F] [--top-k N] [--top-p F] [--min-p F]
                     [--repetition-penalty F] [--seed N] [--json]
     vipera serve <model.gguf> [--host ADDR] [--port N] [--api-key KEY] [--model-id NAME]

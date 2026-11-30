@@ -232,7 +232,7 @@ impl ModelConfig {
     pub fn kv_bytes_per_token_for(&self, ty: KvCacheType) -> Option<u64> {
         let layout = KvLayout::of(ty)?;
         let width = self.kv_heads.checked_mul(self.head_dim)?;
-        if layout == KvLayout::Q8_0 && !width.is_multiple_of(32) {
+        if layout != KvLayout::F16 && !width.is_multiple_of(32) {
             return None;
         }
         let layers = u64::try_from(self.layers).ok()?;
@@ -304,8 +304,8 @@ impl ModelConfig {
             ViperaError::unsupported("kv_heads * head_dim does not fit this build's address space")
         })?;
         let mut expected = Vec::new();
-        for layout in [KvLayout::F16, KvLayout::Q8_0] {
-            if layout == KvLayout::Q8_0 && !width.is_multiple_of(32) {
+        for layout in [KvLayout::F16, KvLayout::Q8_0, KvLayout::Q4_0] {
+            if layout != KvLayout::F16 && !width.is_multiple_of(32) {
                 continue;
             }
             let bytes = 2usize
@@ -323,12 +323,12 @@ impl ModelConfig {
         }
         Err(ViperaError::unsupported(format!(
             "the CPU backend writes {} bytes per position ({}), but the KV cache holds \
-             {bytes_per_token}; plan the cache with --kv-type f16 or q8_0",
+             {bytes_per_token}; plan the cache with --kv-type f16, q8_0, or q4_0",
             expected.join(" or "),
             if expected.len() > 1 {
-                "f16 or q8_0"
+                "f16, q8_0, or q4_0"
             } else {
-                "q8_0"
+                "q8_0 or q4_0"
             }
         )))
     }
@@ -336,13 +336,15 @@ impl ModelConfig {
 
 /// How one cached position is stored.
 ///
-/// `f16` is two bytes per value; `q8_0` is one byte plus a half-precision scale per 32 values, which
-/// is 34 bytes per 32 values — the same arithmetic the planner sizes `--kv-type q8_0` with, so the two
-/// cannot drift apart.
+/// `f16` is two bytes per value; `q8_0` is one byte plus a half-precision scale per 32 values (34
+/// bytes per block), and `q4_0` is 32 nibbles plus that scale (18 bytes per block). Both block sizes
+/// are the arithmetic the planner sizes `--kv-type q8_0` and `--kv-type q4_0` with, so the two cannot
+/// drift apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KvLayout {
     F16,
     Q8_0,
+    Q4_0,
 }
 
 impl KvLayout {
@@ -350,7 +352,7 @@ impl KvLayout {
         match ty {
             KvCacheType::F16 => Some(Self::F16),
             KvCacheType::Q8_0 => Some(Self::Q8_0),
-            KvCacheType::Q4_0 => None,
+            KvCacheType::Q4_0 => Some(Self::Q4_0),
         }
     }
 
@@ -358,6 +360,7 @@ impl KvLayout {
         match self {
             Self::F16 => "f16",
             Self::Q8_0 => "q8_0",
+            Self::Q4_0 => "q4_0",
         }
     }
 
@@ -366,6 +369,7 @@ impl KvLayout {
         match self {
             Self::F16 => width * 2,
             Self::Q8_0 => width / 32 * 34,
+            Self::Q4_0 => width / 32 * 18,
         }
     }
 
@@ -386,6 +390,15 @@ impl KvLayout {
                 crate::compress::encode_q8_0(values, destination);
                 Ok(())
             }
+            Self::Q4_0 => {
+                if !values.len().is_multiple_of(32) || destination.len() < values.len() / 32 * 18 {
+                    return Err(ViperaError::internal(
+                        "a q4_0 KV row needs a whole number of 32-value blocks",
+                    ));
+                }
+                crate::compress::encode_q4_0(values, destination);
+                Ok(())
+            }
         }
     }
 
@@ -402,6 +415,15 @@ impl KvLayout {
                     ));
                 }
                 crate::compress::decode_q8_0(source, values);
+                Ok(())
+            }
+            Self::Q4_0 => {
+                if !values.len().is_multiple_of(32) || source.len() < values.len() / 32 * 18 {
+                    return Err(ViperaError::internal(
+                        "a q4_0 KV row needs a whole number of 32-value blocks",
+                    ));
+                }
+                crate::compress::decode_q4_0(source, values);
                 Ok(())
             }
         }
@@ -4693,15 +4715,9 @@ fn attend_rows_blocks(
         // The batched tile's query rows and accumulators, `group * width` rows of `head_dim`.
         group_q: vec![0.0_f32; batch_rows * head_dim],
         group_o: vec![0.0_f32; batch_rows * head_dim],
-        // q8_0 rows decode into this before the K tile's transposing store; f16 never touches it.
-        head_row: vec![
-            0.0_f32;
-            if layout == KvLayout::Q8_0 {
-                head_dim
-            } else {
-                0
-            }
-        ],
+        // Block-quantized rows decode into this before the K tile's transposing store; f16 never
+        // touches it.
+        head_row: vec![0.0_f32; if layout != KvLayout::F16 { head_dim } else { 0 }],
     };
 
     // One walk of the keys `lo..hi` for the `width` query rows starting at entry `abs_first`, into
@@ -4814,21 +4830,18 @@ fn attend_rows_blocks(
                                 &mut values_f32[row * head_dim..][..head_dim],
                             );
                         }
-                        KvLayout::Q8_0 => {
+                        KvLayout::Q8_0 | KvLayout::Q4_0 => {
                             // The same `[head_dim][keys]` K operand the f16 arm writes, one
                             // decoded row at a time: the dequantized value is what the score
                             // GEMM reads, so the GEMM and everything after it are shared.
-                            crate::compress::decode_q8_0(
-                                &storage[base..][..head_bytes],
-                                &mut head_row[..],
-                            );
+                            layout.decode(&storage[base..][..head_bytes], &mut head_row[..])?;
                             for (dim, value) in head_row.iter().enumerate() {
                                 keys_f32[row + dim * fold_pad] = *value;
                             }
-                            crate::compress::decode_q8_0(
+                            layout.decode(
                                 &storage[value..][..head_bytes],
                                 &mut values_f32[row * head_dim..][..head_dim],
-                            );
+                            )?;
                         }
                     }
                 }
@@ -5151,7 +5164,7 @@ fn sparse_row_scores(
             }
             Ok(())
         }
-        KvLayout::Q8_0 => {
+        KvLayout::Q8_0 | KvLayout::Q4_0 => {
             layout.decode(k_row, key_row)?;
             for head in 0..shape.heads {
                 let kv_head = head / group;
@@ -5314,8 +5327,8 @@ fn attend_entries(
     // disagreed at position 1 (ADR-005). A pass whose entries read different KV views — a batched
     // step of independent sequences — is split into one run per sequence, so it takes the tile too
     // instead of falling through to the per-entry kernel and disagreeing with a lone step.
-    if (kv[0].layout == KvLayout::F16
-        || (kv[0].layout == KvLayout::Q8_0 && shape.head_dim.is_multiple_of(32)))
+    // A block layout needs a head width made of whole 32-value blocks; f16 works at any width.
+    if (kv[0].layout == KvLayout::F16 || shape.head_dim.is_multiple_of(32))
         && !quant::exact_dot_requested()
         && attention_window().is_none()
         && attention_qblock_enabled()
@@ -9051,6 +9064,134 @@ mod tests {
         assert_eq!(config.kv_layout(128).expect("f16"), KvLayout::F16);
         let error = config.kv_layout(96).expect_err("no layout is 96 bytes");
         assert!(error.to_string().contains("--kv-type"), "{error}");
+    }
+
+    #[test]
+    fn a_q4_0_kv_row_round_trips_within_tolerance() {
+        // The layout a `--kv-type q4_0` cache writes: one f16 scale plus 32 nibbles per block.
+        let width = 64;
+        let row_bytes = KvLayout::Q4_0.bytes_per_row(width);
+        assert_eq!(row_bytes, 2 * 18);
+        assert_eq!(KvLayout::Q4_0.name(), "q4_0");
+        assert_eq!(KvLayout::of(KvCacheType::Q4_0), Some(KvLayout::Q4_0));
+
+        let values: Vec<f32> = (0..width)
+            .map(|index| (index as f32 * 7.0).sin() * 4.0 + index as f32 * 0.01)
+            .collect();
+        let mut stored = vec![0u8; row_bytes];
+        KvLayout::Q4_0.encode(&mut stored, &values).expect("encode");
+        let mut decoded = vec![f32::NAN; width];
+        KvLayout::Q4_0
+            .decode(&stored, &mut decoded)
+            .expect("decode");
+
+        // q4_0 is lossy: half a nibble step plus the f16 scale's rounding — do not claim bit-exact.
+        let largest = values
+            .iter()
+            .fold(0.0_f32, |max, value| max.max(value.abs()));
+        let tolerance = largest / 7.0 / 2.0 + largest * 0.001;
+        for (value, decoded) in values.iter().zip(&decoded) {
+            assert!(
+                (value - decoded).abs() <= tolerance,
+                "{value} decoded as {decoded}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_q4_0_cache_row_size_matches_the_planner_arithmetic() {
+        let config = tiny_config();
+        let width = config.kv_heads * config.head_dim;
+        // Same 18-bytes-per-32-values the planner's `bytes_per_element` uses for q4_0.
+        let expected = 2 * config.layers as u64 * (width / 32 * 18) as u64;
+        assert_eq!(
+            config.kv_bytes_per_token_for(KvCacheType::Q4_0),
+            Some(expected)
+        );
+        let config = ModelConfig {
+            layers: 1,
+            head_dim: 33,
+            ..tiny_config()
+        };
+        assert_eq!(config.kv_bytes_per_token_for(KvCacheType::Q4_0), None);
+    }
+
+    #[test]
+    fn qblock_attention_on_a_q4_0_cache_matches_the_per_entry_kernel() {
+        // Both kernels read the same dequantized rows; only the reduction order differs. A test
+        // that left q4_0 on the f16 path would disagree by much more than this tolerance.
+        let shape = AttnShape {
+            heads: 6,
+            kv_heads: 2,
+            head_dim: 64,
+        };
+        let query = shape.heads * shape.head_dim;
+        let width = shape.kv_heads * shape.head_dim;
+        let entries = 8usize;
+        let first = 40usize;
+        let tokens_per_block = 16;
+        let table: Vec<u32> = (0..(first + entries).div_ceil(tokens_per_block) as u32).collect();
+        let mut storage = Vec::new();
+        filled_kv(
+            &mut storage,
+            KvLayout::Q4_0,
+            shape,
+            tokens_per_block,
+            &table,
+            first + entries,
+        );
+        let kv = KvView {
+            storage: &mut storage,
+            table: &table,
+            tokens_per_block,
+            bytes_per_token: 2 * 2 * KvLayout::Q4_0.bytes_per_row(width),
+            layout: KvLayout::Q4_0,
+        };
+        let q: Vec<f32> = (0..entries * query)
+            .map(|at| ((at * 13 % 29) as f32 - 14.0) * 0.07)
+            .collect();
+        let positions: Vec<usize> = (0..entries).map(|slot| first + slot + 1).collect();
+
+        let mut expected = vec![0.0_f32; entries * query];
+        for entry in 0..entries {
+            let read = KvRead::of(&kv);
+            let mut scratch = AttnScratch::default();
+            attend_entry(
+                AttentionCall {
+                    q: &q[entry * query..][..query],
+                    kv: &read,
+                    layer: 0,
+                    positions: positions[entry],
+                    shape,
+                    heads: 0..shape.heads,
+                    out: &mut expected[entry * query..][..query],
+                    fast: fast_softmax_enabled(),
+                },
+                &mut scratch,
+            )
+            .expect("one entry");
+        }
+
+        let reads: Vec<KvRead<'_>> = (0..entries).map(|_| KvRead::of(&kv)).collect();
+        let mut tiled = vec![0.0_f32; entries * query];
+        attend_rows_blocks(
+            &q,
+            &reads,
+            &positions,
+            0,
+            shape,
+            &mut tiled,
+            2,
+            KV_BLOCK,
+            fast_softmax_enabled(),
+        )
+        .expect("q4_0 tile attention");
+        let worst = expected
+            .iter()
+            .zip(&tiled)
+            .map(|(one, many)| (one - many).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(worst < 1e-4, "q4_0 tile moved an output by {worst}");
     }
 
     #[test]
