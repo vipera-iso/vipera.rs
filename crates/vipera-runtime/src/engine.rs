@@ -1087,23 +1087,23 @@ impl<F: ForwardPass> Engine<F> {
         turn.processed += (all.len() - processed) as u64;
 
         // The drafts were proposed from the context; acceptance is the same greedy rule a plain
-        // decode would apply, with the turn's own sampler and recent window.
+        // decode would apply, with the turn's own sampler and recent window. Ask that sampler for
+        // the target's picks, stopping at the first miss or stop token, then let `speculative_accept`
+        // count the prefix that matched the draft.
         let recent_start = |len: usize| len.saturating_sub(config.recent_window);
-        let mut accepted = 0_usize;
-        let mut emit: Vec<u32> = Vec::with_capacity(draft.len() + 1);
+        let mut target: Vec<u32> = Vec::with_capacity(draft.len());
         for index in 0..draft.len() {
             let upto = processed + 1 + index;
             let recent = &all[recent_start(upto)..upto];
             let pick = turn.sampler.sample(&answers[index], recent)?;
-            if pick != draft[index] {
-                break;
-            }
-            accepted += 1;
-            emit.push(pick);
-            if config.eos.contains(&pick) {
+            target.push(pick);
+            if pick != draft[index] || config.eos.contains(&pick) {
                 break;
             }
         }
+        let accepted = speculative_accept(&draft, &target);
+        let mut emit: Vec<u32> = Vec::with_capacity(draft.len() + 1);
+        emit.extend_from_slice(&target[..accepted]);
         let eos = emit.last().is_some_and(|token| config.eos.contains(token));
         if !eos {
             let upto = processed + 1 + accepted;
@@ -2246,6 +2246,183 @@ mod tests {
             "the dropped tail entry is an alias a kept slot still owns"
         );
         assert_eq!(spec.kv().used_blocks(), floor as u64);
+    }
+
+    /// Answers a verify range with a fixed pick per position (the last entry repeats), while plain
+    /// draws come from [`ToyForward`]. Records each range's width so the budget clamp is visible.
+    struct PickRangeForward {
+        inner: ToyForward,
+        picks: Vec<u32>,
+        ranges: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl ForwardPass for PickRangeForward {
+        fn logits(&mut self, context: &mut ForwardContext<'_>) -> Result<Vec<f32>, ViperaError> {
+            self.inner.logits(context)
+        }
+
+        fn logits_range(
+            &mut self,
+            context: &mut ForwardContext<'_>,
+        ) -> Result<Vec<Vec<f32>>, ViperaError> {
+            self.ranges.borrow_mut().push(context.new_tokens.len());
+            Ok((0..context.new_tokens.len())
+                .map(|index| {
+                    let mut logits = vec![0.0f32; self.inner.vocab];
+                    let pick = self.picks[index.min(self.picks.len() - 1)];
+                    logits[pick as usize] = 10.0;
+                    logits
+                })
+                .collect())
+        }
+    }
+
+    fn pick_engine(
+        picks: &[u32],
+        eos: Vec<u32>,
+    ) -> (Engine<PickRangeForward>, Rc<RefCell<Vec<usize>>>) {
+        assert!(!picks.is_empty());
+        let ranges = Rc::new(RefCell::new(Vec::new()));
+        let mut config = greedy();
+        config.speculative = true;
+        config.eos = eos;
+        (
+            engine_with_forward(
+                config,
+                PickRangeForward {
+                    inner: ToyForward::always(16, 0),
+                    picks: picks.to_vec(),
+                    ranges: Rc::clone(&ranges),
+                },
+                64,
+            ),
+            ranges,
+        )
+    }
+
+    /// Four copies of a four-token cycle: the first draw of 0 leaves a context whose trailing
+    /// n-gram repeats, so the next step drafts from it.
+    fn repeating_prompt() -> Vec<u32> {
+        (0..16).map(|index| (index % 4) as u32).collect()
+    }
+
+    /// Run a speculative turn through its first verify step and return that step's report.
+    fn run_to_verify<F: ForwardPass>(
+        engine: &mut Engine<F>,
+        prompt: &[u32],
+        max_new_tokens: u32,
+    ) -> (u64, StepReport) {
+        let id = engine.admit(prompt, max_new_tokens).expect("admit");
+        engine.enqueue(id).expect("enqueue");
+        engine.step().expect("prefill and first draw");
+        let report = engine.step().expect("verify");
+        (id, report)
+    }
+
+    #[test]
+    fn a_verified_draft_accepts_the_whole_draft() {
+        // Draft `[1, 2]`; the target agrees on both and adds 5 after them.
+        let (mut engine, ranges) = pick_engine(&[1, 2, 5], vec![9]);
+        let prompt = repeating_prompt();
+        let (_id, report) = run_to_verify(&mut engine, &prompt, 4);
+
+        assert_eq!(
+            ranges.borrow().as_slice(),
+            &[3usize],
+            "one trailing token plus two drafted ones"
+        );
+        assert_eq!(
+            report
+                .tokens
+                .iter()
+                .map(|token| token.token)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 5],
+            "both draft tokens landed and the target's next pick was drawn"
+        );
+        let generation = report.finished.first().expect("the budget ends the turn");
+        assert_eq!(generation.tokens, vec![0, 1, 2, 5]);
+        assert_eq!(generation.finish, FinishReason::Length);
+        assert_eq!(generation.processed_tokens, 19);
+    }
+
+    #[test]
+    fn a_verified_draft_stops_at_the_first_rejected_token() {
+        // Draft `[1, 2]`; the target takes 1, rejects 2 with 7, and draws 7 in its place.
+        let (mut engine, ranges) = pick_engine(&[1, 7, 5], vec![9]);
+        let prompt = repeating_prompt();
+        let (id, report) = run_to_verify(&mut engine, &prompt, 4);
+
+        assert_eq!(ranges.borrow().as_slice(), &[3usize]);
+        assert_eq!(
+            report
+                .tokens
+                .iter()
+                .map(|token| token.token)
+                .collect::<Vec<_>>(),
+            vec![1, 7],
+            "only the first draft token was kept; the rejected slot emitted the target's pick"
+        );
+        assert!(
+            report.finished.is_empty(),
+            "three of four tokens generated, so the turn goes on"
+        );
+        // The KV prefix keeps 16 prompt tokens, the trailing token, and the one accepted draft
+        // token: 16 + 1 + 1 = 18. The other two verified positions were charged to the turn
+        // (`turn.processed` = 16 + 3 = 19) but their rejected draft row was rolled back, so the
+        // sequence's own cursor is one behind the compute count.
+        assert_eq!(engine.sequence(id).unwrap().processed(), 18);
+    }
+
+    #[test]
+    fn a_stop_token_inside_the_draft_ends_the_turn_without_a_follow_up_draw() {
+        // With room for the full draft `[1, 2, 3, 0]`, token 3 is a stop token at position 2:
+        // acceptance stops there even though 0 would also have matched.
+        let (mut engine, ranges) = pick_engine(&[1, 2, 3, 0, 5], vec![3]);
+        let prompt = repeating_prompt();
+        let (_id, report) = run_to_verify(&mut engine, &prompt, 8);
+
+        assert_eq!(
+            ranges.borrow().as_slice(),
+            &[5usize],
+            "all four drafted positions were computed"
+        );
+        assert_eq!(
+            report
+                .tokens
+                .iter()
+                .map(|token| token.token)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "the stop token is the last accepted one and no extra token follows it"
+        );
+        let generation = report
+            .finished
+            .first()
+            .expect("the stop token ends the turn");
+        assert_eq!(generation.finish, FinishReason::EndOfSequence);
+        assert_eq!(generation.tokens, vec![0, 1, 2, 3]);
+        assert_eq!(generation.processed_tokens, 21);
+    }
+
+    #[test]
+    fn the_token_budget_clamps_the_number_of_verified_draft_positions() {
+        let prompt = repeating_prompt();
+        let (mut tight, tight_ranges) = pick_engine(&[1, 2, 3, 0, 5], vec![9]);
+        let (mut loose, loose_ranges) = pick_engine(&[1, 2, 3, 0, 5], vec![9]);
+        run_to_verify(&mut tight, &prompt, 4);
+        run_to_verify(&mut loose, &prompt, 6);
+
+        assert_eq!(
+            tight_ranges.borrow().as_slice(),
+            &[3usize],
+            "a four-token budget leaves room for only two drafted positions"
+        );
+        assert_eq!(
+            loose_ranges.borrow().as_slice(),
+            &[5usize],
+            "a six-token budget pays for the whole four-token draft"
+        );
     }
 
     #[test]
