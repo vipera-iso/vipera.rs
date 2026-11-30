@@ -16,11 +16,23 @@ pub const QK_K: usize = 256;
 /// Bytes per block: 128 low nibbles, 64 high pairs, 16 scales, one f16.
 pub const BLOCK_BYTES: usize = 210;
 
-// Four, not eight: `ffn_down` is 35 blocks per row, so eight rows of staging would ask for
-// 58.8 KB of shared memory and the launch is refused above 48 KB.
-const ROWS_PER_BLOCK: usize = 4;
-const THREADS: usize = 32 * ROWS_PER_BLOCK;
+/// One warp per row; a CUDA block holds at most 1024 threads, so at most 32 rows.
+const MAX_ROWS_PER_BLOCK: usize = 32;
+const THREADS_PER_ROW: usize = 32;
 pub(crate) const SOURCE: &str = include_str!("q6k_matvec.cu");
+
+/// Rows one block stages, derived from the device's dynamic shared-memory limit.
+///
+/// Each warp stages a whole row in `blocks_per_row * BLOCK_BYTES` bytes, so `rows` of them ask for
+/// `rows * row_bytes`. The kernel takes its warp count from `blockDim.x`, so this only changes how
+/// many rows a block covers; the grid grid-strides over the rest, including a partial last block.
+fn rows_per_block(blocks_per_row: usize, max_shared_mem_bytes: usize) -> usize {
+    let row_bytes = blocks_per_row.saturating_mul(BLOCK_BYTES);
+    if row_bytes == 0 {
+        return MAX_ROWS_PER_BLOCK;
+    }
+    (max_shared_mem_bytes / row_bytes).clamp(1, MAX_ROWS_PER_BLOCK)
+}
 
 /// Q6_K weights resident on the device.
 pub struct Q6kMatrix {
@@ -113,10 +125,23 @@ pub fn matvec_view(
         ));
     }
     let row_bytes = blocks_per_row * BLOCK_BYTES;
+    let rows_per_block = rows_per_block(blocks_per_row, device.max_shared_mem_bytes);
+    let shared = rows_per_block * row_bytes;
+    if shared > device.max_shared_mem_bytes {
+        // Even one row is too wide to stage on this device; refuse by name rather than let the
+        // driver reject the launch with an opaque "too much shared memory" error.
+        return Err(ViperaError::infeasible(format!(
+            "Q6_K needs {row_bytes} bytes of shared memory for one row of {blocks_per_row} blocks, \
+             above this device's {} bytes",
+            device.max_shared_mem_bytes
+        )));
+    }
+    // `shared` is at most the device limit, which came from a positive i32 attribute, so it fits a
+    // launch config without truncation.
     let config = LaunchConfig {
-        grid_dim: (rows.div_ceil(ROWS_PER_BLOCK) as u32, 1, 1),
-        block_dim: (THREADS as u32, 1, 1),
-        shared_mem_bytes: ((ROWS_PER_BLOCK * (row_bytes + 3)) & !3) as u32,
+        grid_dim: (rows.div_ceil(rows_per_block) as u32, 1, 1),
+        block_dim: ((THREADS_PER_ROW * rows_per_block) as u32, 1, 1),
+        shared_mem_bytes: shared as u32,
     };
     let rows_arg = rows as i32;
     let blocks = blocks_per_row as i32;
@@ -131,4 +156,36 @@ pub fn matvec_view(
     unsafe { launch.launch(config) }
         .map_err(|error| ViperaError::internal(format!("Q6_K launch failed: {error}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK_BYTES, MAX_ROWS_PER_BLOCK, THREADS_PER_ROW, rows_per_block};
+
+    #[test]
+    fn a_48kb_device_drops_to_three_rows_for_a_68_block_tensor() {
+        // 68 blocks/row is 14,280 bytes staged per warp: the old fixed four rows asked for 57,120
+        // bytes, above this device's 49,152-byte limit. Three fit; four still do not.
+        let limit = 48 * 1024;
+        assert_eq!(rows_per_block(68, limit), 3);
+        assert!(3 * 68 * BLOCK_BYTES <= limit);
+        assert!(4 * 68 * BLOCK_BYTES > limit);
+    }
+
+    #[test]
+    fn a_57kb_device_regains_four_rows_for_the_same_tensor() {
+        let limit = 57 * 1024;
+        assert_eq!(rows_per_block(68, limit), 4);
+        assert!(4 * 68 * BLOCK_BYTES <= limit);
+        assert!(5 * 68 * BLOCK_BYTES > limit);
+    }
+
+    #[test]
+    fn the_row_choice_never_exceeds_a_block_or_divides_by_zero() {
+        // A 35-block row: six fit in 48 KB, seven do not.
+        assert_eq!(rows_per_block(35, 48 * 1024), 6);
+        assert_eq!(rows_per_block(0, 48 * 1024), MAX_ROWS_PER_BLOCK);
+        assert_eq!(rows_per_block(1, usize::MAX), MAX_ROWS_PER_BLOCK);
+        const { assert!(THREADS_PER_ROW * MAX_ROWS_PER_BLOCK <= 1024) };
+    }
 }
