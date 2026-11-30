@@ -5955,6 +5955,131 @@ on the KV tile order, not on how many queries share the pass), which is why it w
 
 Branch `perf/tiled-a-parity`.
 
+## Attention tile at depth: a decode row cost 3-4x the serial kernel, and the tile's own phases — 2026-11-30
+
+**What was found.** Since the tile kernel became the default (2026-11-28) every pass takes it, including a
+decode step with one query row, and `attend_entries` returns into it before the `VIPERA_ATTN_KV_SPLIT`
+branch is reached. On one thread, one layer, Qwen2.5-1.5B shape (12 heads, 2 KV heads, head dim 128, f16
+KV), the tile kernel against the per-entry serial kernel it replaced (`decode_tile_vs_serial_at_depth`,
+interleaved arms in one process, best of 5):
+
+| positions | tile (before) | serial | tile / serial |
+|---:|---:|---:|---:|
+| 1024 | 0.697 ms | 0.173 ms | 4.02x |
+| 4096 | 2.874 ms | 0.771 ms | 3.73x |
+| 8192 | 5.899 ms | 1.552 ms | 3.80x |
+| 32768 | 25.168 ms | 8.052 ms | 3.13x |
+
+Phases of one 64-key tile for one KV head with its six query heads at one row
+(`decode_tile_phase_cost`): K decode into the `[dim][keys]` operand 5507 ns, V decode 2590 ns, score GEMM
+1720 ns, softmax 1729 ns, value GEMM 1733 ns — 13.3 us, 208 ns a key. Two of those were slow for reasons
+that are not the arithmetic: `f16_row_to_f32` and `f16_row_to_f32_strided` called `_mm256_cvtph_ps` from
+functions without `#[target_feature]`, so every conversion was a call (the same trap the
+`NO_WEIGHT`/test-function rows above describe); and K was written transposed with one scalar store per value.
+
+**What changed, all bit-identical.** One concern, the tile kernel's cost per row:
+
+1. The query heads of one KV head are stacked as the rows of one GEMM when a tile has fewer than four query
+   rows (`BATCH_HEADS_BELOW`): `gemm` works in blocks of four rows, so one decode row per head computed four.
+2. Row conversions under `#[target_feature]`, AVX-512 for V (`f16_row_to_f32`), and K as a 16 x 16
+   register transpose (`f16_rows_to_f32_transposed`) instead of 128 scalar stores a key.
+3. `gemm` blocks of 4 rows x 2 vectors (eight accumulators, was four): a fused chain is four cycles deep.
+4. The softmax row maximum as a vector maximum (`max_of`) instead of `fold(f32::max)`, a serial chain.
+
+Every output element is still the same fused multiply-add chain in `k` order, the conversions are exact, and
+a maximum is order-independent. Held by `gemm_is_the_fused_chain_bit_for_bit`,
+`transposed_key_decode_matches_the_per_row_store_bit_for_bit`, `f16_row_conversion_is_exact_at_every_length`,
+`max_of_matches_the_scalar_fold` and `batched_group_gemm_is_bit_identical_to_per_head`, and end to end by
+`attention_output_bits_hash`: the original and the changed build print the same hash
+(`0929ad7cec6c87a5`) over 27 shape/history/width cases (decode rows, small chunks, a 128-row chunk at 3.9k,
+f16 and q8_0, one and three workers).
+
+**Result, one thread, same machine, `decode_tile_vs_serial_at_depth` after:**
+
+| positions | tile before | tile after | gain | serial | tile / serial |
+|---:|---:|---:|---:|---:|---:|
+| 1024 | 0.697 ms | 0.203 ms | 3.4x | 0.179 ms | 1.13x |
+| 4096 | 2.874 ms | 0.973 ms | 3.0x | 0.773 ms | 1.26x |
+| 8192 | 5.899 ms | 2.001 ms | 2.9x | 1.565 ms | 1.28x |
+| 32768 | 25.168 ms | 7.937 ms | 3.2x | 6.343 ms | 1.25x |
+
+Prompt chunk, 128 query rows over 1024 / 4096 positions of history, one worker (`prefill_tile_at_depth`,
+the original binary and the changed one alternated, three rounds each): 16.1-16.7 -> 10.9-11.2 ms a layer
+at 1024 and 61.5-62.5 -> 40.7-41.2 ms at 4096, **-33%** both, every round. Phases after
+(`decode_tile_phase_cost`): K 989 ns, V 940, score GEMM 933, softmax 618, value GEMM 971 — 4.5 us a tile.
+
+**What this does not have.** Measured on a Xeon (Sapphire Rapids) VM with one vCPU and no model file, not
+on the i5-11300H the rest of this ledger uses: ratios between arms in one process are the claim, absolute
+milliseconds do not travel, and a core with one 512-bit FMA unit may gain less from item 3. No end-to-end
+tok/s, no multi-thread number, and `logits_each_matches_single_passes` and
+`a_batched_step_matches_every_sequence_run_alone` (they need `VIPERA_TEST_MODEL`) were not run; the hash
+above is what stands in for them. Decode attention is still one thread: the KV-chunk parallel decode
+(2026-11-17, 2.6-2.9x at 4-8k, -16% a step at 4096 on the i5) sits behind the tile branch in
+`attend_entries` and is unreachable with the default switches, so making the tile's reduction order
+independent of the worker split is the next lever for decode at depth.
+
+## KV blocks: decode attention on several threads, the same bits at every chunk size — 2026-11-30
+
+**Why.** The entry above made the tile kernel cheap per row, but a decode step is still one row on
+one thread: `attend_entries` returns into the tile kernel before the `VIPERA_ATTN_KV_SPLIT` branch, so
+the 2026-11-17 KV-chunk parallel decode (2.6-2.9x at 4-8k, -16% a step at 4096, on the i5) cannot run
+with the default switches. Re-ordering the two branches would give a decoded position the bits of a
+different reduction than the same position inside a prompt chunk, which speculative decode and the
+prefix cache cannot take.
+
+**What changed.** The history is cut into blocks of `KV_BLOCK` = 1024 positions at fixed absolute
+offsets. A row's attention is the in-order merge (`fold_kv_block`) of one softmax state per block,
+each state computed from scratch over its block with the same tile walk as before (`walk`): the
+first block a row sees is copied, a later one rescales both sides by `exp(m - largest)`. Because a
+row's state per block depends only on that row's query and the keys of the block, and the merge order
+is the block order, the result does not depend on how many rows share the pass or on which worker ran
+which block. A pass of at most 8 rows (`BLOCK_PARALLEL_MAX_ROWS`) over at least 2048 positions
+(`BLOCK_PARALLEL_MIN_HISTORY`) runs its blocks on up to `min(max_threads, physical cores)` workers
+in contiguous runs, the calling thread taking the first run; a longer pass keeps one worker per tile
+of queries and walks that tile's blocks in order, as before.
+
+**Numerics.** A history of at most one block takes no merge: it is the previous kernel bit for bit.
+Longer histories regroup the softmax sums, which moves outputs by rounding. This is a numeric change
+and it is the one the earlier entries did not make.
+
+**What holds, and how it is checked.**
+
+- One block is the old bits: `attention_output_bits_hash` prints `0929ad7cec6c87a5` for the
+  single-block run, the same hash the original build gave over 27 shape/history/width cases (decode
+  rows, small chunks, a 128-row chunk, f16 and q8_0, one and three workers).
+- Blocks regroup within rounding: `kv_blocks_stay_within_rounding_of_the_unsplit_walk`, 1, 4 and 40
+  rows over five blocks, worst output difference 1e-5 of the largest output or less.
+- A position's bits do not depend on the chunk: `kv_blocks_give_a_position_the_same_bits_at_any_chunk_size`,
+  every row of chunks of 1, 2, 5, 33 and 40 rows equals the same position run alone, at a 128-position
+  block over 700 positions and the default block over 3000.
+- Nor on the worker count: `kv_blocks_give_the_same_bits_at_any_worker_count`, 1, 3, 8 and 70 rows
+  over 5000 positions on 1, 2, 3, 4, 5 and 8 workers, bit for bit.
+
+**Cost of the merge and of starting the workers, measured.** One core only, so this is the price and
+not the gain: `decode_tile_vs_serial_at_depth`, one layer, four workers against one on a machine
+that has one core (the extra threads only time-slice), best of 5:
+
+| positions | one worker | four workers | difference |
+|---:|---:|---:|---:|
+| 4096 | 0.853 ms | 1.087 ms | +0.234 ms |
+| 8192 | 2.029 ms | 2.200 ms | +0.171 ms |
+| 32768 | 7.859 ms | 8.810 ms | +0.950 ms |
+
+The prompt-chunk path (128 rows over 1024 / 4096 positions, one worker) against the build before the
+split, ten interleaved rounds each on a VM that alternates between a fast and a slow state:
+minimum 34.69 -> 34.76 ms a layer at 4096 and 9.66 -> 8.87 ms at 1024, medians 44.4 -> 46.8 and
+11.9 -> 12.5 ms. The fast-state minima agree; the medians differ by a few percent, inside what this
+VM does between two runs of the same binary, so a cost under about 5% is not resolved here.
+
+**What this does not have.** No multi-core measurement: one vCPU, no model file, and not the i5 the
+rest of this ledger uses. A model, not a measurement: one layer at 4096 positions is 0.853 ms on one
+worker and four workers each take a quarter of the blocks plus a fixed cost of the order of the
+difference above or less (a real second core does not pay the time-slicing), so roughly 0.3-0.45 ms,
+2-2.7x; at 32768 positions 7.9 ms becomes about 2-3 ms. Whether the i5's four cores give that, and
+what it does to a decode step, has to be read off `vipera generate` at depth with and without the
+change. `logits_each_matches_single_passes` and `a_batched_step_matches_every_sequence_run_alone`
+(they need `VIPERA_TEST_MODEL`) were not run.
+
 ## H1 integer epilogue on the per-256 band — below the gate — 2026-11-29
 
 Branch `perf/epilogue-int` from `9a90365`, switch `VIPERA_EPI_INT` (default off, `env_truthy`), wired

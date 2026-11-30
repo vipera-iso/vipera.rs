@@ -3991,6 +3991,75 @@ const QBLOCK: usize = 4;
 const Q_TILE: usize = 32;
 const KV_TILE: usize = 64;
 
+/// A tile with fewer query rows than this scores the query heads of one KV head in one GEMM, as
+/// `group * width` rows, instead of one GEMM per head. `gemm` works in blocks of four rows, so a
+/// single decode row per head cost four rows of FMAs for one of them; stacking the group's heads
+/// fills the blocks. Every output element is still one fused multiply-add chain in `k` order, so
+/// the result is bit for bit what the per-head calls give.
+const BATCH_HEADS_BELOW: usize = 4;
+
+/// Positions per KV block of the tile kernel. A row's attention is the in-order merge of one
+/// softmax state per block (see [`attend_rows_blocks`]), the blocks at fixed absolute positions, so
+/// the split is the same for every chunk size and worker count. A multiple of [`KV_TILE`].
+const KV_BLOCK: usize = 1024;
+
+/// A pass of at most this many rows over a history of at least [`BLOCK_PARALLEL_MIN_HISTORY`]
+/// positions runs its KV blocks on several workers. Past it a pass has tiles enough for the workers
+/// and keeps one worker per tile.
+const BLOCK_PARALLEL_MAX_ROWS: usize = 8;
+
+/// Two full blocks: a worker's share of a shorter history costs less than starting the worker.
+const BLOCK_PARALLEL_MIN_HISTORY: usize = 2 * KV_BLOCK;
+
+/// Test-only switch: `true` keeps the per-head GEMMs, so one process can time and compare both.
+#[cfg(test)]
+static BATCH_HEADS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn batch_heads_enabled() -> bool {
+    #[cfg(test)]
+    {
+        !BATCH_HEADS_OFF.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+/// One query row's online-softmax step over one tile of scores: mask the row past `visible`, scale,
+/// fold the tile's maximum into the running `m`, rescale the running sum `d` and the accumulator
+/// `o` when it moved, and add the tile's `exp` sum. The same operations, in the same order, for the
+/// per-head and the batched tile.
+fn softmax_tile_row(
+    weights: &mut [f32],
+    visible: usize,
+    scale: f32,
+    m: &mut f32,
+    d: &mut f32,
+    o: &mut [f32],
+) {
+    for weight in &mut weights[visible..] {
+        *weight = 0.0;
+    }
+    if visible == 0 {
+        return;
+    }
+    for weight in &mut weights[..visible] {
+        *weight *= scale;
+    }
+    let block_max = crate::simd::max_of(&weights[..visible]);
+    let largest = m.max(block_max);
+    let alpha = (*m - largest).exp();
+    if alpha != 1.0 {
+        *d *= alpha;
+        for value in o.iter_mut() {
+            *value *= alpha;
+        }
+    }
+    *m = largest;
+    *d += crate::simd::exp_sum_shifted(&mut weights[..visible], largest);
+}
+
 /// Whether a chunk's attention runs the tiled kernel: one decode of `KV_TILE` K and V rows per
 /// query tile, the scores of all `Q_TILE` queries out of one GEMM per head, and the value fold out
 /// of a second one.
@@ -4047,22 +4116,6 @@ fn attention_qblock_enabled() -> bool {
     })
 }
 
-/// Whether a lone entry's tile is split across threads by head.
-///
-/// On by default. The split is bit-identical to one worker — a head never reads another head's
-/// scores or accumulators — so unlike `VIPERA_ATTN_DECODE_ENTRY` it costs nothing numerically; the
-/// switch exists so an A/B can put the one-worker arm back in the same binary.
-fn tile_head_split_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VIPERA_ATTN_TILE_HEADS") {
-        Ok(value) => !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => true,
-    })
-}
-
 /// Whether two entries read the same KV view, which is what lets one traversal serve both of them.
 fn same_kv(a: &KvRead<'_>, b: &KvRead<'_>) -> bool {
     std::ptr::eq(a.storage, b.storage)
@@ -4108,13 +4161,14 @@ fn attend_runs(
         first = end;
     }
     if runs.len() == 1 {
-        // One entry is one query row, so an entry split hands the tile one worker. Its heads are
-        // what divides, and `attend_rows_shared` takes that axis when `entries == 1`.
-        let workers = if entries == 1 {
-            quant::max_threads().min(physical_cores()).max(1)
+        // A few rows spread their KV blocks over the physical cores (the attention is FMA-bound, so
+        // a second thread on a core adds little); a chunk spreads its tiles of queries.
+        let workers = if entries <= BLOCK_PARALLEL_MAX_ROWS {
+            quant::max_threads().min(physical_cores())
         } else {
-            quant::max_threads().min(entries.div_ceil(QBLOCK)).max(1)
-        };
+            quant::max_threads().min(entries.div_ceil(QBLOCK))
+        }
+        .max(1);
         return attend_rows_shared(q, kv, positions, layer, shape, out, workers);
     }
     let cap = quant::max_threads().max(1);
@@ -4198,6 +4252,91 @@ fn attend_rows_shared(
     out: &mut [f32],
     workers: usize,
 ) -> Result<(), ViperaError> {
+    attend_rows_blocks(q, kv, positions, layer, shape, out, workers, KV_BLOCK)
+}
+
+/// One block's online-softmax state for a few rows: `m` and `d` per `[row][head]`, `o` per
+/// `[row][query]`.
+type BlockState = (Vec<f32>, Vec<f32>, Vec<f32>);
+
+/// The decode scratch one tile walk reuses: the K and V tiles, the score tile, and the batched
+/// tile's query rows and accumulators.
+struct TileScratch {
+    keys_f32: Vec<f32>,
+    values_f32: Vec<f32>,
+    scores: Vec<f32>,
+    group_q: Vec<f32>,
+    group_o: Vec<f32>,
+    head_row: Vec<f32>,
+}
+
+/// One block's online-softmax state folded into the running state of the same rows, in block
+/// order: the same rows' `m`/`d`/`o` after the blocks before it are `acc`, the block's own are
+/// `part`, both laid out `[row][head]` (`m`, `d`) and `[row][query]` (`o`).
+///
+/// A row that saw nothing in the block (`d == 0`) leaves `acc` alone, and the first block a row sees
+/// is copied, so a history that fits one block is the unmerged walk's bits. Otherwise the running
+/// maximum moves to the larger of the two and both sides are rescaled by `exp(m - largest)`.
+fn fold_kv_block(
+    acc: (&mut [f32], &mut [f32], &mut [f32]),
+    part: (&[f32], &[f32], &[f32]),
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+) {
+    let (acc_m, acc_d, acc_o) = acc;
+    let (part_m, part_d, part_o) = part;
+    let query = heads * head_dim;
+    for row in 0..rows {
+        for head in 0..heads {
+            let at = row * heads + head;
+            if part_d[at] == 0.0 {
+                continue;
+            }
+            let target = &mut acc_o[row * query + head * head_dim..][..head_dim];
+            let source = &part_o[row * query + head * head_dim..][..head_dim];
+            if acc_d[at] == 0.0 {
+                acc_m[at] = part_m[at];
+                acc_d[at] = part_d[at];
+                target.copy_from_slice(source);
+                continue;
+            }
+            let largest = acc_m[at].max(part_m[at]);
+            let keep = (acc_m[at] - largest).exp();
+            let add = (part_m[at] - largest).exp();
+            acc_d[at] = acc_d[at] * keep + part_d[at] * add;
+            acc_m[at] = largest;
+            for (value, extra) in target.iter_mut().zip(source) {
+                *value = *value * keep + *extra * add;
+            }
+        }
+    }
+}
+
+/// [`attend_rows_shared`] with the history cut into blocks of `kv_block` positions, a multiple of
+/// [`KV_TILE`]. Each row's attention is the in-order merge ([`fold_kv_block`]) of one softmax
+/// state per block, every state computed from scratch over that block alone, and the blocks sit at
+/// fixed absolute positions. So a row's bits depend on its own history and nothing else: not on
+/// how many rows share its pass, not on which worker ran which block. That is what lets a decode
+/// step spread its history over threads and still give the bits a prompt chunk gives the same
+/// position. A history of at most one block takes no merge and is the unsplit walk bit for bit.
+///
+/// A pass of a few rows (decode, a speculative verify) over a long history runs its blocks on
+/// `workers` threads. A longer pass keeps one worker per tile of queries and walks the blocks of a
+/// tile in order: its tiles already fill the workers, and holding every block's state at once would
+/// cost memory the split does not repay.
+#[allow(clippy::too_many_arguments)]
+fn attend_rows_blocks(
+    q: &[f32],
+    kv: &[KvRead<'_>],
+    positions: &[usize],
+    layer: usize,
+    shape: AttnShape,
+    out: &mut [f32],
+    workers: usize,
+    kv_block: usize,
+) -> Result<(), ViperaError> {
+    assert!(kv_block >= KV_TILE && kv_block.is_multiple_of(KV_TILE));
     let entries = positions.len();
     let heads = shape.heads;
     let head_dim = shape.head_dim;
@@ -4211,276 +4350,428 @@ fn attend_rows_shared(
     let head_bytes = layout.bytes_per_row(head_dim);
     let order = AttentionSwitches::from_env().order;
     let scale = 1.0 / (head_dim as f32).sqrt();
-    // One worker per tile of queries: the tile is what shares a decode of the history, so a split
-    // inside one would hand two workers the same rows to decode.
-    let blocks = entries.div_ceil(Q_TILE);
-    // A lone entry has nothing to split by entry, but its heads are independent through the whole
-    // tile: the score GEMM, the softmax and the value fold all run per head on the same decoded
-    // rows, so a head split computes exactly the bits one worker does
-    // (`qblock_head_split_is_bit_identical_to_one_worker`). `VIPERA_ATTN_TILE_HEADS=0` keeps the one
-    // worker, which is what the switch is for.
-    let split_heads = entries == 1 && workers > 1 && tile_head_split_enabled();
-    let workers = if split_heads {
-        workers.min(heads).max(1)
-    } else {
-        workers.min(blocks).max(1)
-    };
-
     let group = shape.heads / shape.kv_heads.max(1);
-    let run = |first: usize,
-               end: usize,
-               hf: usize,
-               hl: usize,
-               slot_out: &mut [f32]|
-     -> Result<(), ViperaError> {
-        let rows = end - first;
-        // A worker owns `hf..hl` of every row, so its output row is `hn * head_dim` wide. A whole
-        // set of heads is `0..heads`, which is what an entry-split worker takes.
-        let hn = hl - hf;
-        let mut m = vec![f32::NEG_INFINITY; rows * heads];
-        let mut d = vec![0.0_f32; rows * heads];
-        let mut o = vec![0.0_f32; rows * query];
+    let batch_rows = group.max(1) * (BATCH_HEADS_BELOW - 1);
+    let storage = kv[0].storage;
+
+    let new_scratch = || TileScratch {
         // One KV tile decoded for the GEMMs: K as the `[head_dim][keys]` operand the score GEMM
         // reads, V as the `[keys][head_dim]` operand the value GEMM reads, and the score tile the
         // two share (it becomes the weights the value GEMM multiplies).
-        let mut keys_f32 = vec![0.0_f32; KV_TILE * head_dim];
-        let mut values_f32 = vec![0.0_f32; KV_TILE * head_dim];
-        let mut scores = vec![0.0_f32; Q_TILE * KV_TILE];
-        let mut key_bases = [0_usize; KV_TILE];
+        keys_f32: vec![0.0_f32; KV_TILE * head_dim],
+        values_f32: vec![0.0_f32; KV_TILE * head_dim],
+        scores: vec![0.0_f32; Q_TILE.max(batch_rows) * KV_TILE],
+        // The batched tile's query rows and accumulators, `group * width` rows of `head_dim`.
+        group_q: vec![0.0_f32; batch_rows * head_dim],
+        group_o: vec![0.0_f32; batch_rows * head_dim],
         // q8_0 rows decode into this before the K tile's transposing store; f16 never touches it.
-        let head_row_len = if layout == KvLayout::Q8_0 {
-            head_dim
-        } else {
-            0
-        };
-        let mut head_row = vec![0.0_f32; head_row_len];
-        let storage = kv[0].storage;
-
-        // One walk of the history per tile of queries and keys: the K and V rows are decoded once
-        // into the tile, the scores of all `Q_TILE` queries come out of one GEMM per head, and the
-        // value fold is the second GEMM. The per-row dot kernels this replaces read the same rows
-        // and paid a call and a scatter per row per head.
-        for tile in (0..rows).step_by(Q_TILE) {
-            let tile_end = (tile + Q_TILE).min(rows);
-            let width = tile_end - tile;
-            // A run's positions increase, so the tile's last one has its longest history.
-            let history = positions[first + tile_end - 1];
-            for kv_head in 0..kv_heads {
-                let head_first = (kv_head * group).min(heads).max(hf);
-                let head_last = ((kv_head + 1) * group).min(heads).min(hl);
-                if head_first >= head_last {
-                    continue;
-                }
-                let mut start = 0;
-                while start < history {
-                    let stop = (start + KV_TILE).min(history);
-                    let mut pending = 0;
-                    kv[0].for_each_row_range(
-                        order,
-                        layer,
-                        layer_bytes,
-                        start,
-                        stop,
-                        |_position, base| {
-                            key_bases[pending] = base;
-                            pending += 1;
-                            Ok(())
-                        },
-                    )?;
-                    let keys = pending;
-                    // The farthest position any row of the tile sees in this key range — the
-                    // `n_valid` of the skip: rows past it are masked for every row, and the GEMMs
-                    // below walk to `fold` instead of the full tile. A row's `visible` here is its
-                    // per-row length, so `fold` is the longest of the run.
-                    let mut fold = 0;
-                    for row in 0..width {
-                        let seen = positions[first + tile + row];
-                        fold = fold.max(keys.min(seen.saturating_sub(start)));
-                    }
-                    if fold == 0 {
-                        // Every row is masked past this range. Positions only grow along a chunk,
-                        // so no later range of the walk is visible either.
-                        break;
-                    }
-                    // Both GEMMs run at a padded fold. `gemm` picks its kernel by shape (`n >= 16
-                    // && k >= 4` on AVX-512, the triple loop otherwise), and `fold` is the
-                    // neighbours' longest visible run, so an unpadded one lets a row's reduction
-                    // order depend on how many tokens share its pass — the chunk dependence that
-                    // kept this kernel opt-in (ADR-005). Padding to 16 takes one path always, and
-                    // the padding is exact: the weights there are zero, and a zero term adds
-                    // nothing whatever the grouping.
-                    let fold_pad = fold.next_multiple_of(16);
-                    // The padded key columns are never decoded this tile, so they read as zero
-                    // rather than as the previous tile's K rows.
-                    keys_f32[..head_dim * fold_pad].fill(0.0);
-                    for row in 0..fold {
-                        let base = key_bases[row] + kv_head * head_bytes;
-                        let value = kv[0].value_row(order, key_bases[row], layer_bytes)
-                            + kv_head * head_bytes;
-                        match layout {
-                            KvLayout::F16 => {
-                                crate::simd::f16_row_to_f32_strided(
-                                    &storage[base..][..head_bytes],
-                                    &mut keys_f32[row..],
-                                    fold_pad,
-                                );
-                                crate::simd::f16_row_to_f32(
-                                    &storage[value..][..head_bytes],
-                                    &mut values_f32[row * head_dim..][..head_dim],
-                                );
-                            }
-                            KvLayout::Q8_0 => {
-                                // The same `[head_dim][keys]` K operand the f16 arm writes, one
-                                // decoded row at a time: the dequantized value is what the score
-                                // GEMM reads, so the GEMM and everything after it are shared.
-                                crate::compress::decode_q8_0(
-                                    &storage[base..][..head_bytes],
-                                    &mut head_row,
-                                );
-                                for (dim, value) in head_row.iter().enumerate() {
-                                    keys_f32[row + dim * fold_pad] = *value;
-                                }
-                                crate::compress::decode_q8_0(
-                                    &storage[value..][..head_bytes],
-                                    &mut values_f32[row * head_dim..][..head_dim],
-                                );
-                            }
-                        }
-                    }
-                    for head in head_first..head_last {
-                        // The GEMM accumulates into its output, and the previous head's weights are
-                        // still in the tile.
-                        scores[..width * fold_pad].fill(0.0);
-                        crate::simd::gemm(
-                            width,
-                            head_dim,
-                            fold_pad,
-                            &q[(first + tile) * query + head * head_dim..],
-                            query,
-                            &keys_f32[..head_dim * fold_pad],
-                            &mut scores[..width * fold_pad],
-                            fold_pad,
-                        );
-                        // TriAttention (arXiv 2611.07256): when every visible score in this tile
-                        // sits below the threshold, the tile contributes ~nothing to the
-                        // attention output — skip the softmax update and the value fold.
-                        if triattention_enabled() {
-                            // The first `fold` scores of each row are the tile's real ones; the
-                            // padding past them is zero and would erase every skip.
-                            let tile_max = (0..width)
-                                .map(|row| {
-                                    scores[row * fold_pad..][..fold]
-                                        .iter()
-                                        .copied()
-                                        .fold(f32::NEG_INFINITY, f32::max)
-                                })
-                                .fold(f32::NEG_INFINITY, f32::max);
-                            if tile_max < triattention_threshold() {
-                                continue;
-                            }
-                        }
-                        for row in 0..width {
-                            let at = (tile + row) * heads + head;
-                            // The rows at or past this query's own position are its future: the
-                            // tile is a prefix of what it may see, so the visible rows are a slice.
-                            let seen = positions[first + tile + row];
-                            let visible = keys.min(seen.saturating_sub(start));
-                            let weights = &mut scores[row * fold_pad..][..fold_pad];
-                            for weight in &mut weights[visible..] {
-                                *weight = 0.0;
-                            }
-                            if visible == 0 {
-                                continue;
-                            }
-                            for weight in &mut weights[..visible] {
-                                *weight *= scale;
-                            }
-                            let block_max = weights[..visible]
-                                .iter()
-                                .copied()
-                                .fold(f32::NEG_INFINITY, f32::max);
-                            let largest = m[at].max(block_max);
-                            let alpha = (m[at] - largest).exp();
-                            if alpha != 1.0 {
-                                d[at] *= alpha;
-                                let slot = (tile + row) * query + head * head_dim;
-                                for value in &mut o[slot..][..head_dim] {
-                                    *value *= alpha;
-                                }
-                            }
-                            m[at] = largest;
-                            d[at] += crate::simd::exp_sum_shifted(&mut weights[..visible], largest);
-                        }
-                        // The value GEMM: every row folds the tile's V rows at its softmax
-                        // weights. It walks to `fold`: a row's scores past its visible length are
-                        // zero, so folding the masked region adds nothing.
-                        crate::simd::gemm(
-                            width,
-                            fold_pad,
-                            head_dim,
-                            &scores[..width * fold_pad],
-                            fold_pad,
-                            &values_f32[..fold_pad * head_dim],
-                            &mut o[tile * query + head * head_dim..],
-                            query,
-                        );
-                    }
-                    start = stop;
-                }
+        head_row: vec![
+            0.0_f32;
+            if layout == KvLayout::Q8_0 {
+                head_dim
+            } else {
+                0
             }
-        }
+        ],
+    };
 
-        for slot in 0..rows {
-            for head in hf..hl {
-                let at = slot * heads + head;
-                let dst =
-                    &mut slot_out[slot * hn * head_dim + (head - hf) * head_dim..][..head_dim];
-                if d[at] == 0.0 {
-                    // Every tile was skipped: the row saw nothing.
-                    dst.fill(0.0);
+    // One walk of the keys `lo..hi` for the `width` query rows starting at entry `abs_first`, into
+    // that range's own softmax state `m`, `d`, `o` (which the caller has reset): the K and V rows
+    // are decoded once into the tile, the scores of all the rows come out of one GEMM per head, and
+    // the value fold is the second GEMM. The per-row dot kernels this replaces read the same rows
+    // and paid a call and a scatter per row per head.
+    let walk = |scratch: &mut TileScratch,
+                abs_first: usize,
+                width: usize,
+                lo: usize,
+                hi: usize,
+                m: &mut [f32],
+                d: &mut [f32],
+                o: &mut [f32]|
+     -> Result<(), ViperaError> {
+        let TileScratch {
+            keys_f32,
+            values_f32,
+            scores,
+            group_q,
+            group_o,
+            head_row,
+        } = scratch;
+        let mut key_bases = [0_usize; KV_TILE];
+        for kv_head in 0..kv_heads {
+            let head_first = (kv_head * group).min(heads);
+            let head_last = ((kv_head + 1) * group).min(heads);
+            if head_first >= head_last {
+                continue;
+            }
+            let batched =
+                width < BATCH_HEADS_BELOW && batch_heads_enabled() && !triattention_enabled();
+            let used_heads = head_last - head_first;
+            let batch_count = used_heads * width;
+            if batched {
+                for local in 0..used_heads {
+                    for row in 0..width {
+                        group_q[(local * width + row) * head_dim..][..head_dim].copy_from_slice(
+                            &q[(abs_first + row) * query + (head_first + local) * head_dim..]
+                                [..head_dim],
+                        );
+                    }
+                }
+                group_o[..batch_count * head_dim].fill(0.0);
+            }
+            let mut start = lo;
+            while start < hi {
+                let stop = (start + KV_TILE).min(hi);
+                let mut pending = 0;
+                kv[0].for_each_row_range(
+                    order,
+                    layer,
+                    layer_bytes,
+                    start,
+                    stop,
+                    |_position, base| {
+                        key_bases[pending] = base;
+                        pending += 1;
+                        Ok(())
+                    },
+                )?;
+                let keys = pending;
+                // The farthest position any row of the tile sees in this key range — the
+                // `n_valid` of the skip: rows past it are masked for every row, and the GEMMs
+                // below walk to `fold` instead of the full tile. A row's `visible` here is its
+                // per-row length, so `fold` is the longest of the run.
+                let mut fold = 0;
+                for row in 0..width {
+                    let seen = positions[abs_first + row];
+                    fold = fold.max(keys.min(seen.saturating_sub(start)));
+                }
+                if fold == 0 {
+                    // Every row is masked past this range. Positions only grow along a chunk,
+                    // so no later range of the walk is visible either.
+                    break;
+                }
+                // Both GEMMs run at a padded fold. `gemm` picks its kernel by shape (`n >= 16
+                // && k >= 4` on AVX-512, the triple loop otherwise), and `fold` is the
+                // neighbours' longest visible run, so an unpadded one lets a row's reduction
+                // order depend on how many tokens share its pass — the chunk dependence that
+                // kept this kernel opt-in (ADR-005). Padding to 16 takes one path always, and
+                // the padding is exact: the weights there are zero, and a zero term adds
+                // nothing whatever the grouping.
+                let fold_pad = fold.next_multiple_of(16);
+                // The padded key columns are never decoded this tile, so they read as zero
+                // rather than as the previous tile's K rows.
+                keys_f32[..head_dim * fold_pad].fill(0.0);
+                if layout == KvLayout::F16 {
+                    // The K tile, sixteen rows at a time through a register transpose; the
+                    // floats are the ones the per-row strided store wrote.
+                    let mut key_rows: [&[u8]; KV_TILE] = [&[]; KV_TILE];
+                    for (row, slot) in key_rows.iter_mut().enumerate().take(fold) {
+                        *slot = &storage[key_bases[row] + kv_head * head_bytes..][..head_bytes];
+                    }
+                    crate::simd::f16_rows_to_f32_transposed(
+                        &key_rows[..fold],
+                        &mut keys_f32[..head_dim * fold_pad],
+                        fold_pad,
+                    );
+                }
+                for row in 0..fold {
+                    let base = key_bases[row] + kv_head * head_bytes;
+                    let value =
+                        kv[0].value_row(order, key_bases[row], layer_bytes) + kv_head * head_bytes;
+                    match layout {
+                        KvLayout::F16 => {
+                            crate::simd::f16_row_to_f32(
+                                &storage[value..][..head_bytes],
+                                &mut values_f32[row * head_dim..][..head_dim],
+                            );
+                        }
+                        KvLayout::Q8_0 => {
+                            // The same `[head_dim][keys]` K operand the f16 arm writes, one
+                            // decoded row at a time: the dequantized value is what the score
+                            // GEMM reads, so the GEMM and everything after it are shared.
+                            crate::compress::decode_q8_0(
+                                &storage[base..][..head_bytes],
+                                &mut head_row[..],
+                            );
+                            for (dim, value) in head_row.iter().enumerate() {
+                                keys_f32[row + dim * fold_pad] = *value;
+                            }
+                            crate::compress::decode_q8_0(
+                                &storage[value..][..head_bytes],
+                                &mut values_f32[row * head_dim..][..head_dim],
+                            );
+                        }
+                    }
+                }
+                if batched {
+                    scores[..batch_count * fold_pad].fill(0.0);
+                    crate::simd::gemm(
+                        batch_count,
+                        head_dim,
+                        fold_pad,
+                        &group_q[..batch_count * head_dim],
+                        head_dim,
+                        &keys_f32[..head_dim * fold_pad],
+                        &mut scores[..batch_count * fold_pad],
+                        fold_pad,
+                    );
+                    for local in 0..used_heads {
+                        for row in 0..width {
+                            let at = row * heads + head_first + local;
+                            let seen = positions[abs_first + row];
+                            let visible = keys.min(seen.saturating_sub(start));
+                            let slot = local * width + row;
+                            softmax_tile_row(
+                                &mut scores[slot * fold_pad..][..fold_pad],
+                                visible,
+                                scale,
+                                &mut m[at],
+                                &mut d[at],
+                                &mut group_o[slot * head_dim..][..head_dim],
+                            );
+                        }
+                    }
+                    crate::simd::gemm(
+                        batch_count,
+                        fold_pad,
+                        head_dim,
+                        &scores[..batch_count * fold_pad],
+                        fold_pad,
+                        &values_f32[..fold_pad * head_dim],
+                        &mut group_o[..batch_count * head_dim],
+                        head_dim,
+                    );
+                    start = stop;
                     continue;
                 }
-                let inverse = 1.0 / d[at];
-                for (out, value) in dst.iter_mut().zip(&o[at * head_dim..(at + 1) * head_dim]) {
-                    *out = *value * inverse;
+                for head in head_first..head_last {
+                    // The GEMM accumulates into its output, and the previous head's weights are
+                    // still in the tile.
+                    scores[..width * fold_pad].fill(0.0);
+                    crate::simd::gemm(
+                        width,
+                        head_dim,
+                        fold_pad,
+                        &q[abs_first * query + head * head_dim..],
+                        query,
+                        &keys_f32[..head_dim * fold_pad],
+                        &mut scores[..width * fold_pad],
+                        fold_pad,
+                    );
+                    // TriAttention (arXiv 2611.07256): when every visible score in this tile
+                    // sits below the threshold, the tile contributes ~nothing to the
+                    // attention output — skip the softmax update and the value fold.
+                    if triattention_enabled() {
+                        // The first `fold` scores of each row are the tile's real ones; the
+                        // padding past them is zero and would erase every skip.
+                        let tile_max = (0..width)
+                            .map(|row| {
+                                scores[row * fold_pad..][..fold]
+                                    .iter()
+                                    .copied()
+                                    .fold(f32::NEG_INFINITY, f32::max)
+                            })
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        if tile_max < triattention_threshold() {
+                            continue;
+                        }
+                    }
+                    for row in 0..width {
+                        let at = row * heads + head;
+                        // The rows at or past this query's own position are its future: the
+                        // tile is a prefix of what it may see, so the visible rows are a slice.
+                        let seen = positions[abs_first + row];
+                        let visible = keys.min(seen.saturating_sub(start));
+                        let slot = row * query + head * head_dim;
+                        softmax_tile_row(
+                            &mut scores[row * fold_pad..][..fold_pad],
+                            visible,
+                            scale,
+                            &mut m[at],
+                            &mut d[at],
+                            &mut o[slot..][..head_dim],
+                        );
+                    }
+                    // The value GEMM: every row folds the tile's V rows at its softmax
+                    // weights. It walks to `fold`: a row's scores past its visible length are
+                    // zero, so folding the masked region adds nothing.
+                    crate::simd::gemm(
+                        width,
+                        fold_pad,
+                        head_dim,
+                        &scores[..width * fold_pad],
+                        fold_pad,
+                        &values_f32[..fold_pad * head_dim],
+                        &mut o[head * head_dim..],
+                        query,
+                    );
+                }
+                start = stop;
+            }
+            if batched {
+                for local in 0..used_heads {
+                    for row in 0..width {
+                        o[row * query + (head_first + local) * head_dim..][..head_dim]
+                            .copy_from_slice(
+                                &group_o[(local * width + row) * head_dim..][..head_dim],
+                            );
+                    }
                 }
             }
         }
         Ok(())
     };
 
-    if workers == 1 {
-        return run(0, entries, 0, heads, out);
+    // The state of rows `first..end` after every block of every tile, normalised into `slot_out`.
+    let finish = |acc_d: &[f32], acc_o: &[f32], rows: usize, slot_out: &mut [f32]| {
+        for slot in 0..rows {
+            for head in 0..heads {
+                let at = slot * heads + head;
+                let dst = &mut slot_out[slot * query + head * head_dim..][..head_dim];
+                if acc_d[at] == 0.0 {
+                    // Every tile was skipped: the row saw nothing.
+                    dst.fill(0.0);
+                    continue;
+                }
+                let inverse = 1.0 / acc_d[at];
+                for (out, value) in dst
+                    .iter_mut()
+                    .zip(&acc_o[at * head_dim..(at + 1) * head_dim])
+                {
+                    *out = *value * inverse;
+                }
+            }
+        }
+    };
+
+    let run = |first: usize, end: usize, slot_out: &mut [f32]| -> Result<(), ViperaError> {
+        let rows = end - first;
+        let mut acc_m = vec![f32::NEG_INFINITY; rows * heads];
+        let mut acc_d = vec![0.0_f32; rows * heads];
+        let mut acc_o = vec![0.0_f32; rows * query];
+        let mut scratch = new_scratch();
+        let mut part_m = vec![f32::NEG_INFINITY; Q_TILE * heads];
+        let mut part_d = vec![0.0_f32; Q_TILE * heads];
+        let mut part_o = vec![0.0_f32; Q_TILE * query];
+        for tile in (0..rows).step_by(Q_TILE) {
+            let tile_end = (tile + Q_TILE).min(rows);
+            let tile_rows = tile_end - tile;
+            // A run's positions increase, so the tile's last one has its longest history.
+            let history = positions[first + tile_end - 1];
+            let mut lo = 0;
+            while lo < history {
+                let hi = lo.saturating_add(kv_block).min(history);
+                part_m[..tile_rows * heads].fill(f32::NEG_INFINITY);
+                part_d[..tile_rows * heads].fill(0.0);
+                part_o[..tile_rows * query].fill(0.0);
+                walk(
+                    &mut scratch,
+                    first + tile,
+                    tile_rows,
+                    lo,
+                    hi,
+                    &mut part_m[..tile_rows * heads],
+                    &mut part_d[..tile_rows * heads],
+                    &mut part_o[..tile_rows * query],
+                )?;
+                fold_kv_block(
+                    (
+                        &mut acc_m[tile * heads..tile_end * heads],
+                        &mut acc_d[tile * heads..tile_end * heads],
+                        &mut acc_o[tile * query..tile_end * query],
+                    ),
+                    (
+                        &part_m[..tile_rows * heads],
+                        &part_d[..tile_rows * heads],
+                        &part_o[..tile_rows * query],
+                    ),
+                    tile_rows,
+                    heads,
+                    head_dim,
+                );
+                lo = hi;
+            }
+        }
+        finish(&acc_d, &acc_o, rows, slot_out);
+        Ok(())
+    };
+
+    // A few rows over a long history: the blocks are the parallel unit.
+    let history = positions.last().copied().unwrap_or(0);
+    let block_count = history.div_ceil(kv_block);
+    let block_workers = workers.min(block_count);
+    if entries <= BLOCK_PARALLEL_MAX_ROWS
+        && history >= BLOCK_PARALLEL_MIN_HISTORY
+        && block_workers > 1
+    {
+        // Each worker takes a contiguous run of blocks and returns their states in block order.
+        let run_blocks = |from: usize, to: usize| -> Result<Vec<BlockState>, ViperaError> {
+            let mut scratch = new_scratch();
+            let mut states: Vec<BlockState> = Vec::with_capacity(to - from);
+            for block in from..to {
+                let lo = block * kv_block;
+                let hi = (lo + kv_block).min(history);
+                let mut m = vec![f32::NEG_INFINITY; entries * heads];
+                let mut d = vec![0.0_f32; entries * heads];
+                let mut o = vec![0.0_f32; entries * query];
+                walk(&mut scratch, 0, entries, lo, hi, &mut m, &mut d, &mut o)?;
+                states.push((m, d, o));
+            }
+            Ok(states)
+        };
+        let ranges: Vec<(usize, usize)> = (0..block_workers)
+            .map(|part| {
+                (
+                    block_count * part / block_workers,
+                    block_count * (part + 1) / block_workers,
+                )
+            })
+            .collect();
+        let results: Vec<Result<Vec<BlockState>, ViperaError>> = thread::scope(|scope| {
+            let handles: Vec<_> = ranges[1..]
+                .iter()
+                .map(|&(from, to)| scope.spawn(move || run_blocks(from, to)))
+                .collect();
+            // The calling thread takes the first run instead of waiting for it.
+            let mut all = vec![run_blocks(ranges[0].0, ranges[0].1)];
+            all.extend(
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("a block attention worker panicked")),
+            );
+            all
+        });
+        let mut acc_m = vec![f32::NEG_INFINITY; entries * heads];
+        let mut acc_d = vec![0.0_f32; entries * heads];
+        let mut acc_o = vec![0.0_f32; entries * query];
+        for result in results {
+            for (m, d, o) in result? {
+                fold_kv_block(
+                    (&mut acc_m, &mut acc_d, &mut acc_o),
+                    (&m, &d, &o),
+                    entries,
+                    heads,
+                    head_dim,
+                );
+            }
+        }
+        finish(&acc_d, &acc_o, entries, out);
+        return Ok(());
     }
 
-    if split_heads {
-        let mut cursor: &mut [f32] = out;
-        let mut jobs = Vec::with_capacity(workers);
-        for part in 0..workers {
-            let hf = heads * part / workers;
-            let hl = heads * (part + 1) / workers;
-            let (slot, rest) = cursor.split_at_mut((hl - hf) * head_dim);
-            cursor = rest;
-            jobs.push((hf, hl, slot));
-        }
-        let results: Vec<Result<(), ViperaError>> = thread::scope(|scope| {
-            let handles: Vec<_> = jobs
-                .into_iter()
-                .map(|(hf, hl, slot)| scope.spawn(move || run(0, entries, hf, hl, slot)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("a qblock attention worker panicked"))
-                .collect()
-        });
-        return results.into_iter().collect();
+    // One worker per tile of queries: the tile is what shares a decode of the history, so a split
+    // inside one would hand two workers the same rows to decode.
+    let tiles = entries.div_ceil(Q_TILE);
+    let workers = workers.min(tiles).max(1);
+    if workers == 1 {
+        return run(0, entries, out);
     }
 
     let mut jobs: Vec<(usize, usize, &mut [f32])> = Vec::with_capacity(workers);
     let mut cursor: &mut [f32] = out;
     for part in 0..workers {
-        let first = blocks * part / workers;
-        let end = blocks * (part + 1) / workers;
+        let first = tiles * part / workers;
+        let end = tiles * (part + 1) / workers;
         let row_start = first * Q_TILE;
         let row_end = (end * Q_TILE).min(entries);
         let (slot, rest) = cursor.split_at_mut((row_end - row_start) * query);
@@ -4491,7 +4782,7 @@ fn attend_rows_shared(
     let results: Vec<Result<(), ViperaError>> = thread::scope(|scope| {
         let handles: Vec<_> = jobs
             .into_iter()
-            .map(|(first, end, slot)| scope.spawn(move || run(first, end, 0, heads, slot)))
+            .map(|(first, end, slot)| scope.spawn(move || run(first, end, slot)))
             .collect();
         handles
             .into_iter()
@@ -6544,55 +6835,6 @@ mod tests {
         }
     }
 
-    /// A lone entry's tile split by head against the same call on one worker: byte for byte. A
-    /// head's score GEMM, softmax and value fold never read another head, so the split only decides
-    /// which thread does the same arithmetic.
-    #[test]
-    fn qblock_head_split_is_bit_identical_to_one_worker() {
-        let shape = AttnShape {
-            heads: 12,
-            kv_heads: 2,
-            head_dim: 128,
-        };
-        let positions = 700_usize;
-        let tokens_per_block = 16;
-        let table: Vec<u32> = (0..positions.div_ceil(tokens_per_block) as u32).collect();
-        let mut storage = Vec::new();
-        filled_kv(
-            &mut storage,
-            KvLayout::F16,
-            shape,
-            tokens_per_block,
-            &table,
-            positions,
-        );
-        let width = shape.kv_heads * shape.head_dim;
-        let bytes_per_token = 2 * 2 * KvLayout::F16.bytes_per_row(width);
-        let kv = KvView {
-            storage: &mut storage,
-            table: &table,
-            tokens_per_block,
-            bytes_per_token,
-            layout: KvLayout::F16,
-        };
-        let query = shape.heads * shape.head_dim;
-        let q: Vec<f32> = (0..query)
-            .map(|at| ((at * 13 % 29) as f32 - 14.0) * 0.05)
-            .collect();
-        let mut one = vec![0.0_f32; query];
-        {
-            let read = [KvRead::of(&kv)];
-            attend_rows_shared(&q, &read, &[positions], 0, shape, &mut one, 1).expect("one worker");
-        }
-        for workers in [2_usize, 3, 8] {
-            let mut many = vec![0.0_f32; query];
-            let read = [KvRead::of(&kv)];
-            attend_rows_shared(&q, &read, &[positions], 0, shape, &mut many, workers)
-                .expect("head split");
-            assert_eq!(one, many, "workers = {workers}");
-        }
-    }
-
     /// The buffered kernel against the streaming one with sharing off: same bits, at every block
     /// boundary. Sharing is pinned off here because the shared kernel regroups each head's sum and
     /// is only held within rounding, by the test below.
@@ -8007,6 +8249,524 @@ mod tests {
                 best[1],
                 best[0] / best[1]
             );
+        }
+    }
+
+    /// One layer of single-entry decode attention on one thread, at depth: the tile kernel a decode
+    /// step takes by default (`attend_rows_shared`, one query row) against the per-entry serial
+    /// kernel it replaced (`attend_entry`). One worker each, interleaved in one process, so the
+    /// ratio is the work per position and not a parallel speedup:
+    ///
+    /// ```text
+    /// cargo test -p vipera-backend-cpu --release --lib decode_tile_vs_serial_at_depth -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "measurement, not a correctness check"]
+    fn decode_tile_vs_serial_at_depth() {
+        use std::time::Instant;
+        let shape = AttnShape {
+            heads: 12,
+            kv_heads: 2,
+            head_dim: 128,
+        };
+        let q: Vec<f32> = (0..shape.heads * shape.head_dim)
+            .map(|at| ((at * 13 % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        for positions in [1024_usize, 4096, 8192, 32768] {
+            let table: Vec<u32> = (0..positions.div_ceil(16) as u32).collect();
+            let mut storage = Vec::new();
+            filled_kv(&mut storage, KvLayout::F16, shape, 16, &table, positions);
+            let width = shape.kv_heads * shape.head_dim;
+            let kv = KvView {
+                bytes_per_token: 2 * 2 * KvLayout::F16.bytes_per_row(width),
+                storage: &mut storage,
+                table: &table,
+                tokens_per_block: 16,
+                layout: KvLayout::F16,
+            };
+            let read = KvRead::of(&kv);
+            let reads = [KvRead::of(&kv)];
+            let calls = (2_000_000 / positions).max(2);
+            let mut out = vec![0.0_f32; shape.heads * shape.head_dim];
+            let mut best = [f64::INFINITY; 4];
+            for _ in 0..5 {
+                for (arm, slot) in best.iter_mut().enumerate() {
+                    BATCH_HEADS_OFF.store(arm == 2, std::sync::atomic::Ordering::Relaxed);
+                    let started = Instant::now();
+                    for _ in 0..calls {
+                        if arm != 1 {
+                            let workers = if arm == 3 { 4 } else { 1 };
+                            attend_rows_shared(
+                                &q,
+                                &reads,
+                                &[positions],
+                                0,
+                                shape,
+                                &mut out,
+                                workers,
+                            )
+                            .expect("tile attention");
+                        } else {
+                            let mut scratch = AttnScratch::default();
+                            attend_entry(
+                                AttentionCall {
+                                    q: &q,
+                                    kv: &read,
+                                    layer: 0,
+                                    positions,
+                                    shape,
+                                    heads: 0..shape.heads,
+                                    out: &mut out,
+                                },
+                                &mut scratch,
+                            )
+                            .expect("serial attention");
+                        }
+                        std::hint::black_box(&out);
+                    }
+                    *slot = slot.min(started.elapsed().as_secs_f64() * 1e3 / calls as f64);
+                }
+            }
+            BATCH_HEADS_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+            println!(
+                "positions {positions:>5}: tile batched {:.3} ms, tile per-head {:.3} ms, serial {:.3} ms per layer; x28 layers: {:.1} / {:.1} / {:.1} ms per token; four workers {:.3} ms ({:+.3} ms over one: the cost of starting them and merging, as long as the machine has one core)",
+                best[0],
+                best[2],
+                best[1],
+                best[0] * 28.0,
+                best[2] * 28.0,
+                best[1] * 28.0,
+                best[3],
+                best[3] - best[0]
+            );
+        }
+    }
+
+    /// The pieces the three block tests share: one f16 cache of `last` positions and a runner that
+    /// attends the rows whose visible lengths are `seen`, one query vector per visible length.
+    fn with_block_cache<R>(
+        shape: AttnShape,
+        last: usize,
+        body: impl FnOnce(&dyn Fn(&[usize], usize, usize) -> Vec<f32>) -> R,
+    ) -> R {
+        let query = shape.heads * shape.head_dim;
+        let width = shape.kv_heads * shape.head_dim;
+        let table: Vec<u32> = (0..last.div_ceil(16) as u32).collect();
+        let mut storage = Vec::new();
+        filled_kv(&mut storage, KvLayout::F16, shape, 16, &table, last);
+        let kv = KvView {
+            bytes_per_token: 2 * 2 * KvLayout::F16.bytes_per_row(width),
+            storage: &mut storage,
+            table: &table,
+            tokens_per_block: 16,
+            layout: KvLayout::F16,
+        };
+        let run = |seen: &[usize], workers: usize, block: usize| -> Vec<f32> {
+            let reads: Vec<KvRead<'_>> = (0..seen.len()).map(|_| KvRead::of(&kv)).collect();
+            let q: Vec<f32> = seen
+                .iter()
+                .flat_map(|&length| {
+                    (0..query).map(move |at| (((at + length * 7) * 13 % 29) as f32 - 14.0) * 0.07)
+                })
+                .collect();
+            let mut out = vec![0.0_f32; seen.len() * query];
+            attend_rows_blocks(&q, &reads, seen, 0, shape, &mut out, workers, block)
+                .expect("block attention");
+            out
+        };
+        body(&run)
+    }
+
+    fn bits_of(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|value| value.to_bits()).collect()
+    }
+
+    /// A position's bits do not depend on how many rows share its pass, with the history cut into
+    /// blocks: every row of a chunk equals the same position run alone, for a small block over a
+    /// short history and for the default block over a long one.
+    #[test]
+    fn kv_blocks_give_a_position_the_same_bits_at_any_chunk_size() {
+        let shape = AttnShape {
+            heads: 6,
+            kv_heads: 2,
+            head_dim: 64,
+        };
+        let query = shape.heads * shape.head_dim;
+        for (block, last) in [(128_usize, 700_usize), (KV_BLOCK, 3000)] {
+            with_block_cache(shape, last, |run| {
+                for rows in [1_usize, 2, 5, 33, 40] {
+                    let seen: Vec<usize> = (last + 1 - rows..=last).collect();
+                    let chunk = run(&seen, 1, block);
+                    for (slot, &length) in seen.iter().enumerate() {
+                        let alone = run(&[length], 1, block);
+                        assert!(
+                            bits_of(&chunk[slot * query..][..query]) == bits_of(&alone),
+                            "block {block}, {rows} rows: position {length} moved a bit"
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    /// A pass's bits do not depend on how many workers run its blocks, for the block-parallel few
+    /// rows and for the tile-parallel chunk.
+    #[test]
+    fn kv_blocks_give_the_same_bits_at_any_worker_count() {
+        let shape = AttnShape {
+            heads: 12,
+            kv_heads: 2,
+            head_dim: 128,
+        };
+        let last = 5000;
+        with_block_cache(shape, last, |run| {
+            for rows in [1_usize, 3, 8, 70] {
+                let seen: Vec<usize> = (last + 1 - rows..=last).collect();
+                let single = bits_of(&run(&seen, 1, KV_BLOCK));
+                for workers in [2_usize, 3, 4, 5, 8] {
+                    assert!(
+                        bits_of(&run(&seen, workers, KV_BLOCK)) == single,
+                        "{rows} rows on {workers} workers differ from one worker"
+                    );
+                }
+            }
+        });
+    }
+
+    /// Cutting the history into blocks regroups the softmax sums, so it is held to rounding of the
+    /// unsplit walk: a few parts in 1e-6 of the largest output, on a history of five blocks.
+    #[test]
+    fn kv_blocks_stay_within_rounding_of_the_unsplit_walk() {
+        let shape = AttnShape {
+            heads: 12,
+            kv_heads: 2,
+            head_dim: 128,
+        };
+        let last = 5000;
+        with_block_cache(shape, last, |run| {
+            for rows in [1_usize, 4, 40] {
+                let seen: Vec<usize> = (last + 1 - rows..=last).collect();
+                let split = run(&seen, 1, KV_BLOCK);
+                let whole = run(&seen, 1, 1 << 40);
+                let largest = whole.iter().fold(0.0_f32, |best, v| best.max(v.abs()));
+                let worst = split
+                    .iter()
+                    .zip(&whole)
+                    .fold(0.0_f32, |worst, (a, b)| worst.max((a - b).abs()));
+                assert!(
+                    worst <= 1e-5 * largest.max(1e-3),
+                    "{rows} rows: blocks moved an output by {worst} of {largest}"
+                );
+            }
+        });
+    }
+
+    /// What each phase of one decode tile costs: a KV tile of 64 keys for one KV head with its
+    /// group of six query heads at one row, on the Qwen2.5-1.5B shape. Measurement only.
+    #[test]
+    #[ignore = "measurement, not a correctness check"]
+    fn decode_tile_phase_cost() {
+        use std::time::Instant;
+        const HD: usize = 128;
+        const KEYS: usize = KV_TILE;
+        const GROUP: usize = 6;
+        let mut seed = 0x9E37_79B9_u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0
+        };
+        let key_rows: Vec<Vec<u8>> = (0..KEYS)
+            .map(|_| {
+                (0..HD)
+                    .flat_map(|_| crate::quant::f32_to_f16(next()).to_le_bytes())
+                    .collect()
+            })
+            .collect();
+        let q: Vec<f32> = (0..GROUP * HD).map(|_| next()).collect();
+        let mut keys_f32 = vec![0.0_f32; KEYS * HD];
+        let mut values_f32 = vec![0.0_f32; KEYS * HD];
+        let mut scores = vec![0.0_f32; GROUP * KEYS];
+        let mut o = vec![0.0_f32; GROUP * HD];
+        let reps = 4000;
+        let time = |label: &str, work: &mut dyn FnMut()| {
+            let mut best = f64::INFINITY;
+            for _ in 0..5 {
+                let started = Instant::now();
+                for _ in 0..reps {
+                    work();
+                }
+                best = best.min(started.elapsed().as_secs_f64() / reps as f64);
+            }
+            println!(
+                "{label:<28} {:>8.1} ns per tile, {:>6.1} ns per key",
+                best * 1e9,
+                best * 1e9 / KEYS as f64
+            );
+        };
+        time("memset keys_f32", &mut || {
+            keys_f32.fill(0.0);
+            std::hint::black_box(&keys_f32);
+        });
+        time("K decode strided", &mut || {
+            for (row, bytes) in key_rows.iter().enumerate() {
+                crate::simd::f16_row_to_f32_strided(bytes, &mut keys_f32[row..], KEYS);
+            }
+            std::hint::black_box(&keys_f32);
+        });
+        time("K decode transposed", &mut || {
+            let rows: Vec<&[u8]> = key_rows.iter().map(Vec::as_slice).collect();
+            crate::simd::f16_rows_to_f32_transposed(&rows, &mut keys_f32, KEYS);
+            std::hint::black_box(&keys_f32);
+        });
+        time("V decode", &mut || {
+            for (row, bytes) in key_rows.iter().enumerate() {
+                crate::simd::f16_row_to_f32(bytes, &mut values_f32[row * HD..][..HD]);
+            }
+            std::hint::black_box(&values_f32);
+        });
+        time("QK gemm 6 rows", &mut || {
+            scores.fill(0.0);
+            crate::simd::gemm(GROUP, HD, KEYS, &q, HD, &keys_f32, &mut scores, KEYS);
+            std::hint::black_box(&scores);
+        });
+        time("softmax 6 rows", &mut || {
+            let mut m = [f32::NEG_INFINITY; GROUP];
+            let mut d = [0.0_f32; GROUP];
+            for row in 0..GROUP {
+                softmax_tile_row(
+                    &mut scores[row * KEYS..][..KEYS],
+                    KEYS,
+                    0.088,
+                    &mut m[row],
+                    &mut d[row],
+                    &mut o[row * HD..][..HD],
+                );
+            }
+            std::hint::black_box((&scores, &o));
+        });
+        time("PV gemm 6 rows", &mut || {
+            crate::simd::gemm(GROUP, KEYS, HD, &scores, KEYS, &values_f32, &mut o, HD);
+            std::hint::black_box(&o);
+        });
+    }
+
+    /// A hash of the tile kernel's output bits over decode rows, small chunks and a prompt chunk, f16
+    /// and q8_0 rows, for comparing two builds of the kernel: equal hashes mean equal bits.
+    #[test]
+    #[ignore = "prints a hash for comparing builds, not a check"]
+    fn attention_output_bits_hash() {
+        // One hash with the history in a single block, which is the unsplit walk's bits, and one
+        // with the default blocks.
+        let mut hashes = [0xcbf2_9ce4_8422_2325_u64; 2];
+        for (shape, layout) in [
+            (
+                AttnShape {
+                    heads: 12,
+                    kv_heads: 2,
+                    head_dim: 128,
+                },
+                KvLayout::F16,
+            ),
+            (
+                AttnShape {
+                    heads: 6,
+                    kv_heads: 2,
+                    head_dim: 64,
+                },
+                KvLayout::F16,
+            ),
+            (
+                AttnShape {
+                    heads: 4,
+                    kv_heads: 4,
+                    head_dim: 64,
+                },
+                KvLayout::Q8_0,
+            ),
+        ] {
+            let query = shape.heads * shape.head_dim;
+            let width = shape.kv_heads * shape.head_dim;
+            for (first, entries) in [
+                (0_usize, 1_usize),
+                (15, 1),
+                (70, 1),
+                (300, 2),
+                (1100, 1),
+                (130, 3),
+                (200, 5),
+                (700, 40),
+                (3900, 128),
+            ] {
+                let table: Vec<u32> = (0..(first + entries).div_ceil(16) as u32).collect();
+                let mut storage = Vec::new();
+                filled_kv(&mut storage, layout, shape, 16, &table, first + entries);
+                let kv = KvView {
+                    bytes_per_token: 2 * 2 * layout.bytes_per_row(width),
+                    storage: &mut storage,
+                    table: &table,
+                    tokens_per_block: 16,
+                    layout,
+                };
+                let reads: Vec<KvRead<'_>> = (0..entries).map(|_| KvRead::of(&kv)).collect();
+                let q: Vec<f32> = (0..entries * query)
+                    .map(|at| ((at * 13 % 29) as f32 - 14.0) * 0.07)
+                    .collect();
+                let positions: Vec<usize> = (0..entries).map(|slot| first + slot + 1).collect();
+                for workers in [1_usize, 3] {
+                    for (slot, block) in [1_usize << 40, KV_BLOCK].into_iter().enumerate() {
+                        let mut out = vec![0.0_f32; entries * query];
+                        attend_rows_blocks(
+                            &q, &reads, &positions, 0, shape, &mut out, workers, block,
+                        )
+                        .expect("tile attention");
+                        for value in &out {
+                            hashes[slot] = (hashes[slot] ^ u64::from(value.to_bits()))
+                                .wrapping_mul(0x0100_0000_01b3);
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "attention output bits hash: {:016x} single block, {:016x} default blocks",
+            hashes[0], hashes[1]
+        );
+    }
+
+    /// One layer of prompt-chunk attention on one thread, at depth: 128 query rows with 4096
+    /// positions of history on the Qwen2.5-1.5B shape, through the tile kernel. One worker, so the
+    /// figure is the kernel and not the parallel split:
+    ///
+    /// ```text
+    /// cargo test -p vipera-backend-cpu --release --lib prefill_tile_at_depth -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "measurement, not a correctness check"]
+    fn prefill_tile_at_depth() {
+        use std::time::Instant;
+        let shape = AttnShape {
+            heads: 12,
+            kv_heads: 2,
+            head_dim: 128,
+        };
+        let query = shape.heads * shape.head_dim;
+        let entries = 128_usize;
+        for history in [1024_usize, 4096] {
+            let total = history + entries;
+            let table: Vec<u32> = (0..total.div_ceil(16) as u32).collect();
+            let mut storage = Vec::new();
+            filled_kv(&mut storage, KvLayout::F16, shape, 16, &table, total);
+            let width = shape.kv_heads * shape.head_dim;
+            let kv = KvView {
+                bytes_per_token: 2 * 2 * KvLayout::F16.bytes_per_row(width),
+                storage: &mut storage,
+                table: &table,
+                tokens_per_block: 16,
+                layout: KvLayout::F16,
+            };
+            let reads: Vec<KvRead<'_>> = (0..entries).map(|_| KvRead::of(&kv)).collect();
+            let q: Vec<f32> = (0..entries * query)
+                .map(|at| ((at * 13 % 29) as f32 - 14.0) * 0.05)
+                .collect();
+            let positions: Vec<usize> = (0..entries).map(|slot| history + slot + 1).collect();
+            let mut out = vec![0.0_f32; entries * query];
+            let mut best = f64::INFINITY;
+            for _ in 0..4 {
+                let started = Instant::now();
+                for _ in 0..2 {
+                    attend_rows_shared(&q, &reads, &positions, 0, shape, &mut out, 1)
+                        .expect("tile attention");
+                    std::hint::black_box(&out);
+                }
+                best = best.min(started.elapsed().as_secs_f64() * 1e3 / 2.0);
+            }
+            println!(
+                "history {history:>5}, {entries} rows: {best:.2} ms per layer, x28 layers {:.0} ms per chunk (one thread)",
+                best * 28.0
+            );
+        }
+    }
+
+    /// Stacking a KV head's query heads into one GEMM must not move a bit: narrow tiles (one to
+    /// three query rows) with the batched path and with the per-head path, on shapes whose history
+    /// crosses several `KV_TILE`s, a partial last tile, f16 and q8_0 rows, and groups of one, three
+    /// and six heads.
+    #[test]
+    fn batched_group_gemm_is_bit_identical_to_per_head() {
+        for (shape, layout) in [
+            (
+                AttnShape {
+                    heads: 12,
+                    kv_heads: 2,
+                    head_dim: 128,
+                },
+                KvLayout::F16,
+            ),
+            (
+                AttnShape {
+                    heads: 6,
+                    kv_heads: 2,
+                    head_dim: 64,
+                },
+                KvLayout::F16,
+            ),
+            (
+                AttnShape {
+                    heads: 4,
+                    kv_heads: 4,
+                    head_dim: 64,
+                },
+                KvLayout::Q8_0,
+            ),
+        ] {
+            let query = shape.heads * shape.head_dim;
+            let width = shape.kv_heads * shape.head_dim;
+            let tokens_per_block = 16;
+            for (first, entries) in [
+                (0_usize, 1_usize),
+                (70, 1),
+                (300, 1),
+                (1100, 1),
+                (200, 2),
+                (130, 3),
+            ] {
+                let table: Vec<u32> =
+                    (0..(first + entries).div_ceil(tokens_per_block) as u32).collect();
+                let mut storage = Vec::new();
+                filled_kv(
+                    &mut storage,
+                    layout,
+                    shape,
+                    tokens_per_block,
+                    &table,
+                    first + entries,
+                );
+                let kv = KvView {
+                    bytes_per_token: 2 * 2 * layout.bytes_per_row(width),
+                    storage: &mut storage,
+                    table: &table,
+                    tokens_per_block,
+                    layout,
+                };
+                let reads: Vec<KvRead<'_>> = (0..entries).map(|_| KvRead::of(&kv)).collect();
+                let q: Vec<f32> = (0..entries * query)
+                    .map(|at| ((at * 13 % 29) as f32 - 14.0) * 0.07)
+                    .collect();
+                let positions: Vec<usize> = (0..entries).map(|slot| first + slot + 1).collect();
+                let mut arms = Vec::new();
+                for off in [true, false] {
+                    BATCH_HEADS_OFF.store(off, std::sync::atomic::Ordering::Relaxed);
+                    let mut out = vec![0.0_f32; entries * query];
+                    attend_rows_shared(&q, &reads, &positions, 0, shape, &mut out, 1)
+                        .expect("tile attention");
+                    arms.push(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+                }
+                BATCH_HEADS_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+                assert!(
+                    arms[0] == arms[1],
+                    "{shape:?} {layout:?} first {first} entries {entries}: the batched tile moved a bit"
+                );
+            }
         }
     }
 
