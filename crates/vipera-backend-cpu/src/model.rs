@@ -15,6 +15,7 @@ use std::thread;
 use vipera_core::gguf::{GgmlType, GgufFile, TensorInfo, Value};
 use vipera_core::planner::KvCacheType;
 use vipera_errors::ViperaError;
+use vipera_runtime::moe::MoeRouter;
 use vipera_runtime::{BatchContext, BatchEntry, ForwardContext, ForwardPass};
 
 use crate::pool::Pool;
@@ -87,6 +88,10 @@ pub struct ModelConfig {
     pub head_dim: usize,
     /// Feed-forward width.
     pub ffn: usize,
+    /// Routed experts in an MoE FFN; `0` for a dense model.
+    pub n_expert: usize,
+    /// Experts a token selects per MoE layer (GGUF `expert_used_count`); `0` for dense.
+    pub n_expert_used: usize,
     /// Vocabulary size, from the embedding's row count.
     pub vocab: usize,
     /// RMSNorm epsilon.
@@ -203,6 +208,19 @@ impl RopeScaling {
 }
 
 impl ModelConfig {
+    /// The top-k selection policy the file declares, or `None` for a dense model.
+    ///
+    /// Expert tensors are not loaded yet (T085/T086); the policy is derived here from the model's
+    /// own metadata so dispatch does not depend on a process-wide switch. A config built by hand
+    /// cannot ask for more experts per token than the model has.
+    pub fn moe_router(&self) -> Option<MoeRouter> {
+        if self.n_expert == 0 || self.n_expert_used == 0 {
+            None
+        } else {
+            Some(MoeRouter::new(self.n_expert_used.min(self.n_expert)))
+        }
+    }
+
     /// Bytes one position occupies in an `f16` KV cache: K and V for every layer.
     pub fn kv_bytes_per_token(&self) -> u64 {
         self.kv_bytes_per_token_for(KvCacheType::F16).unwrap_or(0)
@@ -661,6 +679,11 @@ impl CpuBackend {
         }
         let config = ModelConfig::from_gguf(file)?;
         config.checked_dims()?;
+        if config.n_expert != 0 {
+            return Err(ViperaError::unsupported(
+                "this build reads MoE metadata but does not load expert tensors yet",
+            ));
+        }
         let architecture = file
             .metadata
             .get("general.architecture")
@@ -1636,10 +1659,16 @@ impl ModelConfig {
             .and_then(Value::as_str)
             .ok_or_else(|| ViperaError::unsupported("model does not declare general.architecture"))?
             .to_owned();
-        if !matches!(architecture.as_str(), "qwen2" | "qwen3" | "llama") {
+        // `qwen3moe` shares the qwen3 block layout and names its MoE counts with the same prefix.
+        // Its expert tensors are not loaded yet, so `from_weights` refuses it below an explicit
+        // error; the config parser must still accept it so the routing policy can be read.
+        if !matches!(
+            architecture.as_str(),
+            "qwen2" | "qwen3" | "qwen3moe" | "llama"
+        ) {
             return Err(ViperaError::unsupported(format!(
-                "the CPU backend implements the qwen2/qwen3/llama block layouts, and this model is \
-                 \"{architecture}\""
+                "the CPU backend implements the qwen2/qwen3/qwen3moe/llama block layouts, and this \
+                 model is \"{architecture}\""
             )));
         }
         let key = |suffix: &str| format!("{architecture}.{suffix}");
@@ -1673,6 +1702,17 @@ impl ModelConfig {
         let ffn = u64_of("feed_forward_length")?.ok_or_else(|| {
             ViperaError::unsupported(format!("{architecture}.feed_forward_length is missing"))
         })?;
+        // GGUF names the MoE counts `expert_count` and `expert_used_count` under the architecture
+        // prefix. A dense model declares neither; a model that declares one must declare both and
+        // select no more experts than it has.
+        let n_expert = u64_of("expert_count")?.unwrap_or(0);
+        let n_expert_used = u64_of("expert_used_count")?.unwrap_or(0);
+        if (n_expert == 0) != (n_expert_used == 0) || n_expert_used > n_expert {
+            return Err(ViperaError::unsupported(format!(
+                "{architecture}: expert_count = {n_expert}, expert_used_count = {n_expert_used}; \
+                 a model must declare both, with 0 < used <= count"
+            )));
+        }
         let vocab = file
             .tensors
             .iter()
@@ -1715,6 +1755,8 @@ impl ModelConfig {
             kv_heads,
             head_dim,
             ffn,
+            n_expert,
+            n_expert_used,
             vocab,
             rms_eps: f32_of("attention.layer_norm_rms_epsilon", 1e-6),
             rope_base: f32_of("rope.freq_base", 10_000.0),
@@ -6037,6 +6079,7 @@ fn vector(file: &GgufFile, data: &[u8], name: &str, len: usize) -> Result<Vec<f3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vipera_runtime::moe::MoeOffloader;
 
     #[test]
     fn the_prefill_chunk_is_max_batch_only_on_the_tiled_level() {
@@ -6389,11 +6432,12 @@ mod tests {
     /// A GGUF v3 file carrying the five keys `ModelConfig::from_gguf` reads, one F32
     /// `token_embd.weight` so the vocabulary can be read, and the `rope.scaling.type` asked for.
     fn synthetic_qwen2(rope_type: &str) -> Vec<u8> {
-        synthetic_gguf("qwen2", rope_type)
+        synthetic_gguf("qwen2", rope_type, None)
     }
 
-    /// [`synthetic_qwen2`] for any architecture name: the keys are prefixed with it.
-    fn synthetic_gguf(architecture: &str, rope_type: &str) -> Vec<u8> {
+    /// [`synthetic_qwen2`] for any architecture name: the keys are prefixed with it. `moe`, when
+    /// present, adds the two GGUF expert-count keys to the same file.
+    fn synthetic_gguf(architecture: &str, rope_type: &str, moe: Option<(u32, u32)>) -> Vec<u8> {
         fn push_string(out: &mut Vec<u8>, text: &str) {
             out.extend_from_slice(&(text.len() as u64).to_le_bytes());
             out.extend_from_slice(text.as_bytes());
@@ -6419,13 +6463,26 @@ mod tests {
         push_string(&mut metadata, &format!("{architecture}.rope.scaling.type"));
         metadata.extend_from_slice(&8u32.to_le_bytes());
         push_string(&mut metadata, rope_type);
+        if let Some((experts, used)) = moe {
+            push_u32_key(
+                &mut metadata,
+                &format!("{architecture}.expert_count"),
+                experts,
+            );
+            push_u32_key(
+                &mut metadata,
+                &format!("{architecture}.expert_used_count"),
+                used,
+            );
+        }
 
         let mut out = Vec::new();
         out.extend_from_slice(b"GGUF");
         out.extend_from_slice(&3u32.to_le_bytes());
         out.extend_from_slice(&1u64.to_le_bytes());
-        // One architecture key, four shape keys, and the rotary rule.
-        out.extend_from_slice(&6u64.to_le_bytes());
+        // One architecture key, four shape keys, the rotary rule, and two optional MoE counts.
+        let metadata_count: u64 = if moe.is_some() { 8 } else { 6 };
+        out.extend_from_slice(&metadata_count.to_le_bytes());
         out.extend_from_slice(&metadata);
         // `token_embd.weight`: F32, dims [4, 8], so the vocabulary reads as 8.
         push_string(&mut out, "token_embd.weight");
@@ -6583,7 +6640,7 @@ mod tests {
             ("qwen3", RopeLayout::NeoX),
             ("llama", RopeLayout::Norm),
         ] {
-            let file = GgufFile::parse(&synthetic_gguf(architecture, "none"))
+            let file = GgufFile::parse(&synthetic_gguf(architecture, "none", None))
                 .expect("the synthetic file parses");
             assert_eq!(
                 ModelConfig::from_gguf(&file)
@@ -6592,6 +6649,59 @@ mod tests {
                 want,
                 "{architecture}"
             );
+        }
+    }
+
+    /// Config fixture: an MoE architecture passes the whitelist, its metadata parses, and the
+    /// router derived from it selects the same experts the runtime's policy defines.
+    #[test]
+    fn moe_metadata_parses_and_dispatches_through_the_router() {
+        let file = GgufFile::parse(&synthetic_gguf("qwen3moe", "none", Some((8, 2))))
+            .expect("the synthetic MoE file parses");
+        let config = ModelConfig::from_gguf(&file).expect("qwen3moe is a supported architecture");
+        assert_eq!(config.n_expert, 8);
+        assert_eq!(config.n_expert_used, 2);
+
+        let router = config.moe_router().expect("an MoE config has a router");
+        let offloader: &dyn MoeOffloader = &router;
+        let logits = [0.1, 0.9, 0.5, 0.7, -1.0, 0.3, 0.2, 0.4];
+        let mut selected = Vec::new();
+        offloader.select_experts(&logits, 4, &mut selected);
+        assert_eq!(selected, vec![1, 3], "the two highest logits win");
+
+        // The same architecture without expert keys stays dense: no router, nothing dispatched.
+        let dense = GgufFile::parse(&synthetic_gguf("qwen3", "none", None)).expect("dense file");
+        let dense = ModelConfig::from_gguf(&dense).expect("dense config");
+        assert_eq!((dense.n_expert, dense.n_expert_used), (0, 0));
+        assert!(dense.moe_router().is_none());
+    }
+
+    #[test]
+    fn an_moe_file_is_not_loaded_as_a_dense_model() {
+        // The whitelist accepts the config, but expert tensors are T085/T086 work: a load must say
+        // so instead of quietly running an MoE layer as a single dense FFN.
+        let file = GgufFile::parse(&synthetic_gguf("qwen3moe", "none", Some((8, 2))))
+            .expect("the synthetic MoE file parses");
+        // `expect_err` would demand `Debug` on the `Ok` type (`CpuBackend`); `.err()` keeps this
+        // assertion to the error without adding a derive the rest of the model does not need.
+        let message = CpuBackend::from_bytes(Vec::new(), &file)
+            .err()
+            .expect("expert tensors are not wired yet")
+            .to_string();
+        assert!(message.contains("expert tensors"), "{message}");
+    }
+
+    #[test]
+    fn inconsistent_moe_metadata_is_refused_by_name() {
+        // One count without the other, or a top-k above the expert count, is not a usable config.
+        for (experts, used) in [(0, 2), (8, 0), (2, 3)] {
+            let file = GgufFile::parse(&synthetic_gguf("llama", "none", Some((experts, used))))
+                .expect("the synthetic file parses");
+            let message = ModelConfig::from_gguf(&file)
+                .expect_err("inconsistent MoE counts are not a model")
+                .to_string();
+            assert!(message.contains("expert_count"), "{message}");
+            assert!(message.contains("expert_used_count"), "{message}");
         }
     }
 
@@ -8351,6 +8461,8 @@ mod tests {
             kv_heads: 8,
             head_dim: 128,
             ffn: 64,
+            n_expert: 0,
+            n_expert_used: 0,
             vocab: 8,
             rms_eps: 1e-6,
             rope_base: 10_000.0,
@@ -8775,6 +8887,8 @@ mod tests {
             kv_heads: 1,
             head_dim: 32,
             ffn: 64,
+            n_expert: 0,
+            n_expert_used: 0,
             vocab: 8,
             rms_eps: 1e-6,
             rope_base: 10_000.0,
@@ -8792,6 +8906,8 @@ mod tests {
             kv_heads: 1,
             head_dim: 32,
             ffn: 64,
+            n_expert: 0,
+            n_expert_used: 0,
             vocab: 8,
             rms_eps: 1e-6,
             rope_base: 10_000.0,
