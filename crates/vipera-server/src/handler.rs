@@ -1312,11 +1312,7 @@ fn completion_logprob_json(
     logprob: f32,
     top: &[(u32, f32)],
 ) -> String {
-    let logprob = if logprob.is_finite() {
-        logprob
-    } else {
-        0.0
-    };
+    let logprob = if logprob.is_finite() { logprob } else { 0.0 };
     let mut alternatives = String::new();
     for (id, probability) in top {
         let probability = if probability.is_finite() {
@@ -1350,7 +1346,9 @@ mod tests {
             "qwen2",
             Some("hi"),
             None,
-            Some(r#"{"tokens":["hi"],"token_logprobs":[-0.5],"top_logprobs":[{"hi":-0.5}],"text_offset":[0]}"#),
+            Some(
+                r#"{"tokens":["hi"],"token_logprobs":[-0.5],"top_logprobs":[{"hi":-0.5}],"text_offset":[0]}"#,
+            ),
         );
         assert!(frame.contains("text_offset"));
         assert!(!frame.contains(r#""logprobs":null"#));
