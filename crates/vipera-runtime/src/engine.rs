@@ -795,7 +795,9 @@ impl<F: ForwardPass> Engine<F> {
         let decode: Vec<u64> = self
             .turns
             .iter()
-            .filter(|(_, turn)| turn.phase == Phase::Decode && !(alone && turn.speculative))
+            .filter(|(_, turn)| {
+                turn.phase == Phase::Decode && !(prefill.is_empty() && alone && turn.speculative)
+            })
             .map(|(id, _)| *id)
             .collect();
         let batch: Vec<u64> = if prefill.is_empty() {
@@ -1552,6 +1554,19 @@ mod tests {
             }
             Ok(results)
         }
+
+        fn logits_range(
+            &mut self,
+            context: &mut ForwardContext<'_>,
+        ) -> Result<Vec<Vec<f32>>, ViperaError> {
+            let mut answers = Vec::with_capacity(context.new_tokens.len());
+            for _ in 0..context.new_tokens.len() {
+                let mut logits = vec![0.0f32; self.inner.vocab];
+                logits[3] = 10.0;
+                answers.push(logits);
+            }
+            Ok(answers)
+        }
     }
 
     /// Step until nothing is queued or running, collecting tokens in the order they were drawn.
@@ -2143,6 +2158,52 @@ mod tests {
         assert!(
             first_decode < last_chunk,
             "decode waited for the whole prompt: {widths:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_prompt_does_not_starve_a_speculative_decode_turn() {
+        let (forward, widths) = WidthRecording::new(32);
+        let mut config = greedy();
+        config.speculative = true;
+        config.max_batch = 2;
+        let mut engine = engine_with_forward(config, forward, 128);
+
+        // Ten prompt chunks of four tokens each, next to a speculative turn that has already
+        // prefilled and only needs to decode. A speculative turn is kept out of the batched decode
+        // when it decodes alone; that must not also keep it out while a prompt is still chunking.
+        let prompt: Vec<u32> = (1..=40).collect();
+        let long = engine.admit(&prompt, 2).unwrap();
+        let short = engine.admit(&[7, 8], 4).unwrap();
+        engine.enqueue(long).unwrap();
+        engine.enqueue(short).unwrap();
+
+        let mut short_draws = 0;
+        for _ in 0..1000 {
+            let report = engine.step().unwrap();
+            short_draws += report
+                .tokens
+                .iter()
+                .filter(|token| token.sequence == short)
+                .count();
+            if engine.turns.is_empty() && engine.waiting.is_empty() {
+                break;
+            }
+        }
+
+        assert_eq!(short_draws, 4, "the speculative short turn kept its budget");
+        let widths = widths.borrow();
+        let first_decode = widths
+            .iter()
+            .position(|&width| width == 1)
+            .expect("no decode step ran");
+        let last_chunk = widths
+            .iter()
+            .rposition(|&width| width > 1)
+            .expect("the prompt never chunked");
+        assert!(
+            first_decode < last_chunk,
+            "the speculative decode waited for the whole prompt: {widths:?}"
         );
     }
 
