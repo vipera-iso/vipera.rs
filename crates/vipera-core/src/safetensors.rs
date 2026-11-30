@@ -4,10 +4,29 @@
 //! bytes of UTF-8 JSON describing the tensors; the weights come after the header. This module reads
 //! only the header, so a model's tensor list is available without loading its data.
 
+use std::collections::HashSet;
+
 use vipera_errors::ViperaError;
 
 /// Deepest JSON nesting accepted in a header.
 const MAX_DEPTH: usize = 32;
+
+/// Most tensors a header may declare before the tensor list is reserved.
+const MAX_TENSORS: usize = 100_000;
+
+/// Most dimensions a tensor shape may declare before a dimension vector is reserved.
+const MAX_SHAPE_DIMS: usize = 16;
+
+/// Byte width of a dtype this reader can size. Unknown dtypes are refused, never guessed.
+fn dtype_byte_width(dtype: &str) -> Option<u64> {
+    Some(match dtype {
+        "BOOL" | "U8" | "I8" => 1,
+        "F16" | "BF16" | "U16" | "I16" => 2,
+        "F32" | "U32" | "I32" => 4,
+        "F64" | "U64" | "I64" => 8,
+        _ => return None,
+    })
+}
 
 /// One tensor declared by a safetensors header, without its weights.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,9 +92,25 @@ impl SafeTensorsFile {
             ));
         };
 
+        if entries.len() > MAX_TENSORS {
+            return Err(ViperaError::parse(
+                8,
+                format!(
+                    "header declares {} entries, limit is {MAX_TENSORS}",
+                    entries.len()
+                ),
+            ));
+        }
         let data_len = data.len() - header_end;
-        let mut tensors = Vec::with_capacity(entries.len());
+        let mut tensors = Vec::with_capacity(entries.len().min(4096));
+        let mut seen = HashSet::new();
         for (name, value) in entries {
+            if !seen.insert(name.as_str()) {
+                return Err(ViperaError::parse(
+                    8,
+                    format!("tensor \"{name}\" appears more than once"),
+                ));
+            }
             if name == "__metadata__" {
                 continue;
             }
@@ -101,6 +136,15 @@ impl SafeTensorsFile {
             let shape = field("shape").and_then(Json::as_array).ok_or_else(|| {
                 ViperaError::parse(8, format!("tensor \"{name}\" has no array shape"))
             })?;
+            if shape.len() > MAX_SHAPE_DIMS {
+                return Err(ViperaError::parse(
+                    8,
+                    format!(
+                        "tensor \"{name}\" has {} dimensions, limit is {MAX_SHAPE_DIMS}",
+                        shape.len()
+                    ),
+                ));
+            }
             let mut dims = Vec::with_capacity(shape.len());
             for dim in shape {
                 let dim = dim.as_u64().ok_or_else(|| {
@@ -136,6 +180,30 @@ impl SafeTensorsFile {
                     8,
                     format!(
                         "tensor \"{name}\" data offsets [{begin}, {end}) fall outside the {data_len} bytes of data"
+                    ),
+                ));
+            }
+
+            let width = dtype_byte_width(&dtype).ok_or_else(|| {
+                ViperaError::unsupported(format!(
+                    "tensor \"{name}\" has dtype \"{dtype}\" with no known byte width"
+                ))
+            })?;
+            let elements = dims.iter().try_fold(1u64, |acc, dim| acc.checked_mul(*dim));
+            let expected = elements
+                .and_then(|elements| elements.checked_mul(width))
+                .ok_or_else(|| {
+                    ViperaError::parse(
+                        8,
+                        format!("tensor \"{name}\" shape {dims:?} overflows its byte count"),
+                    )
+                })?;
+            let actual = end - begin;
+            if actual != expected {
+                return Err(ViperaError::parse(
+                    8,
+                    format!(
+                        "tensor \"{name}\" shape {dims:?} with dtype {dtype} needs {expected} bytes, but data offsets [{begin}, {end}) span {actual}"
                     ),
                 ));
             }
@@ -490,5 +558,75 @@ mod tests {
         let header = r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}"#;
         let err = SafeTensorsFile::parse(&fixture(header, 4)).unwrap_err();
         assert!(err.to_string().contains("expected ',' or '}'"), "{err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_tensor_names() {
+        let header = r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"w":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}"#;
+        let err = SafeTensorsFile::parse(&fixture(header, 8)).unwrap_err();
+        assert!(err.to_string().contains("more than once"), "{err}");
+    }
+
+    #[test]
+    fn rejects_a_shape_that_needs_more_bytes_than_the_range() {
+        let header = r#"{"w":{"dtype":"F32","shape":[2,2],"data_offsets":[0,4]}}"#;
+        let err = SafeTensorsFile::parse(&fixture(header, 4)).unwrap_err();
+        assert!(err.to_string().contains("needs 16 bytes"), "{err}");
+    }
+
+    #[test]
+    fn rejects_a_range_larger_than_the_shape_needs() {
+        let header = r#"{"w":{"dtype":"F16","shape":[2],"data_offsets":[0,8]}}"#;
+        let err = SafeTensorsFile::parse(&fixture(header, 8)).unwrap_err();
+        assert!(err.to_string().contains("needs 4 bytes"), "{err}");
+    }
+
+    #[test]
+    fn rejects_an_unknown_dtype_instead_of_guessing_its_width() {
+        let header = r#"{"w":{"dtype":"MYSTERY","shape":[1],"data_offsets":[0,4]}}"#;
+        let err = SafeTensorsFile::parse(&fixture(header, 4)).unwrap_err();
+        assert!(err.to_string().contains("MYSTERY"), "{err}");
+    }
+
+    #[test]
+    fn rejects_an_overflowing_shape_product() {
+        let header = r#"{"w":{"dtype":"F16","shape":[18446744073709551615,18446744073709551615],"data_offsets":[0,4]}}"#;
+        let err = SafeTensorsFile::parse(&fixture(header, 4)).unwrap_err();
+        assert!(err.to_string().contains("overflow"), "{err}");
+    }
+
+    #[test]
+    fn rejects_an_untrusted_tensor_count_before_reserving_capacity() {
+        let mut header = String::from("{");
+        for i in 0..=MAX_TENSORS {
+            if i > 0 {
+                header.push(',');
+            }
+            header.push_str(&format!(
+                "\"t{i}\":{{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[{},{}]}}",
+                i * 4,
+                (i + 1) * 4
+            ));
+        }
+        header.push('}');
+        let err = SafeTensorsFile::parse(&fixture(&header, (MAX_TENSORS + 1) * 4)).unwrap_err();
+        assert!(err.to_string().contains("limit"), "{err}");
+    }
+
+    #[test]
+    fn rejects_an_untrusted_number_of_shape_dimensions() {
+        let shape = format!("[1{}]", ",1".repeat(MAX_SHAPE_DIMS + 1));
+        let header = format!(r#"{{"w":{{"dtype":"F32","shape":{shape},"data_offsets":[0,4]}}}}"#);
+        let err = SafeTensorsFile::parse(&fixture(&header, 4)).unwrap_err();
+        assert!(err.to_string().contains("dimensions"), "{err}");
+    }
+
+    #[test]
+    fn rejects_a_file_truncated_inside_the_data_section() {
+        let header = r#"{"w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}"#;
+        let mut bytes = fixture(header, 16);
+        bytes.truncate(bytes.len() - 8);
+        let err = SafeTensorsFile::parse(&bytes).unwrap_err();
+        assert!(err.to_string().contains("outside"), "{err}");
     }
 }
