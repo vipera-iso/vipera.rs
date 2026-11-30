@@ -444,6 +444,12 @@ fn finish_prep(job: PrepJob) -> Vec<OwnedActivation> {
     built
 }
 
+/// What a worker made of one task.
+enum Finished {
+    Rows(Vec<f32>),
+    Prep(Vec<OwnedActivation>),
+}
+
 /// Take jobs until the queue closes, answering each with the rows it produced.
 fn run_worker<'d, const B: usize>(
     jobs: &Receiver<Task<'d, B>>,
@@ -451,43 +457,39 @@ fn run_worker<'d, const B: usize>(
     prepared: &Sender<PrepReply>,
 ) {
     for task in jobs {
-        let job = match task {
-            Task::Rows(job) => job,
-            Task::Prep(job) => {
-                let first_entry = job.first_entry;
-                let reply =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish_prep(job)))
-                        .map_or((usize::MAX, Vec::new()), |built| (first_entry, built));
-                if prepared.send(reply).is_err() {
-                    return;
-                }
-                continue;
-            }
+        let (prep, first) = match &task {
+            Task::Rows(job) => (false, job.first_row),
+            Task::Prep(job) => (true, job.first_entry),
         };
-        let mut values = vec![0.0_f32; job.count * B];
-        let activation = BatchActivation::new(&job.activations);
-        // A panic inside one job must not hang the parent in replies.recv():
-        // catch it, signal the parent with the sentinel, and keep the worker alive.
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            quant::fill_rows_batch(
-                job.ty,
-                job.data,
-                job.stride,
-                job.first_row,
-                &activation,
-                job.packed,
-                &mut values,
-                job.tile.as_deref(),
-            );
-        }))
-        .is_err();
-        if panicked {
-            if replies.send((usize::MAX, Vec::new())).is_err() {
-                return;
+        // A panic anywhere in one task — allocating the buffer, reading the activation, or in the
+        // kernel — must still answer that task and leave the worker alive: the parent counted every
+        // dispatched job, so a task with no reply turns `replies.recv()` into a hang. The guard used
+        // to cover only `fill_rows_batch`, and a panic in `BatchActivation::new` killed the worker.
+        let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task {
+            Task::Rows(job) => {
+                let mut values = vec![0.0_f32; job.count * B];
+                let activation = BatchActivation::new(&job.activations);
+                quant::fill_rows_batch(
+                    job.ty,
+                    job.data,
+                    job.stride,
+                    job.first_row,
+                    &activation,
+                    job.packed,
+                    &mut values,
+                    job.tile.as_deref(),
+                );
+                Finished::Rows(values)
             }
-            continue;
-        }
-        if replies.send((job.first_row, values)).is_err() {
+            Task::Prep(job) => Finished::Prep(finish_prep(job)),
+        }));
+        let sent = match finished {
+            Ok(Finished::Rows(values)) => replies.send((first, values)).is_ok(),
+            Ok(Finished::Prep(built)) => prepared.send((first, built)).is_ok(),
+            Err(_) if prep => prepared.send((usize::MAX, Vec::new())).is_ok(),
+            Err(_) => replies.send((usize::MAX, Vec::new())).is_ok(),
+        };
+        if !sent {
             return;
         }
     }
@@ -520,6 +522,39 @@ mod tests {
             );
             assert!(result.is_err(), "expected internal error, got {result:?}");
         });
+    }
+
+    #[test]
+    fn a_worker_that_panics_before_the_kernel_still_replies() {
+        // The panic is in `BatchActivation::new` (an inconsistent activation makes `x()` slice out
+        // of bounds), which used to sit outside the worker's catch: the thread unwound, no reply
+        // was sent, and the parent blocked forever on `replies.recv()`.
+        let (jobs, queue) = std::sync::mpsc::channel::<Task<'_, 1>>();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let (prep_tx, _prep_rx) = std::sync::mpsc::channel();
+        jobs.send(Task::Rows(Job {
+            data: &[],
+            packed: None,
+            stride: 0,
+            ty: vipera_core::gguf::GgmlType::F32,
+            first_row: 0,
+            count: 1,
+            activations: Arc::new([OwnedActivation::poisoned_for_tests()]),
+            tile: None,
+        }))
+        .expect("send job");
+        drop(jobs);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || run_worker(&queue, &reply_tx, &prep_tx));
+            worker
+                .join()
+                .expect("the worker must survive a panicking job");
+        });
+        let (first_row, values) = reply_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the dispatched job must always be answered");
+        assert_eq!(first_row, usize::MAX);
+        assert!(values.is_empty());
     }
 
     fn pseudo_random(seed: u64, len: usize) -> Vec<f32> {
