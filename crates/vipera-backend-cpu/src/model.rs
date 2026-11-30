@@ -4882,6 +4882,48 @@ fn attend_rows_blocks(
     results.into_iter().collect()
 }
 
+/// Score one query row against one packed K row, for every query head.
+///
+/// The sparse kernel's pass 1. An f16 row is dotted where it lies; a q8_0 row is dequantised into
+/// `key_row` once and every head dots the decoded values. The first port read every row as f16,
+/// which takes a q8_0 row's block scale and quant bytes as half-precision numbers and scores a
+/// different row than the one the cache wrote (and read past the row when the width is small).
+/// `key_row` is what makes the read follow `layout`.
+fn sparse_row_scores(
+    query: &[f32],
+    layout: KvLayout,
+    k_row: &[u8],
+    shape: AttnShape,
+    group: usize,
+    key_row: &mut [f32],
+    scores: &mut [f32],
+) -> Result<(), ViperaError> {
+    let head_dim = shape.head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    match layout {
+        KvLayout::F16 => {
+            for head in 0..shape.heads {
+                let kv_head = head / group;
+                let packed = &k_row[kv_head * head_dim * 2..][..head_dim * 2];
+                scores[head] =
+                    crate::simd::dot_f16_f32(&query[head * head_dim..][..head_dim], packed) * scale;
+            }
+            Ok(())
+        }
+        KvLayout::Q8_0 => {
+            layout.decode(k_row, key_row)?;
+            for head in 0..shape.heads {
+                let kv_head = head / group;
+                scores[head] = crate::simd::dot_f32(
+                    &query[head * head_dim..][..head_dim],
+                    &key_row[kv_head * head_dim..][..head_dim],
+                ) * scale;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Prefill-sparse attention (DisSparse, arXiv 2611.28522): per query entry, score the history and
 /// attend over the top-`N` rows only. Switch: `VIPERA_PREFILL_SPARSE` (default off); budget:
 /// `VIPERA_PREFILL_SPARSE_N` (default `min(positions, 128)`).
@@ -4899,11 +4941,12 @@ fn attend_rows_sparse(
     let group = shape.heads / shape.kv_heads;
     let width = shape.kv_heads * head_dim;
     let order = AttentionSwitches::from_env().order;
-    let scale = 1.0 / (head_dim as f32).sqrt();
     let storage = kv[0].storage;
     let layer_bytes = kv[0].layout.bytes_per_row(width);
     let mut scores = Vec::new();
     let mut value_row = vec![0.0_f32; width];
+    let mut key_row = vec![0.0_f32; width];
+    let mut row_scores = vec![0.0_f32; shape.heads];
     let mut window = vec![0.0_f32; shape.heads * head_dim];
     for entry in 0..entries {
         let pos = positions[entry];
@@ -4911,20 +4954,26 @@ fn attend_rows_sparse(
             out[entry * query..][..query].fill(0.0);
             continue;
         }
-        // Pass 1: per head, the score of every row of the history.
+        // Pass 1: per head, the score of every row of the history. A row is decoded once and
+        // dotted for every head that shares it, which is also what keeps a q8_0 row's bytes from
+        // being read as f16 ([`sparse_row_scores`]).
         scores.clear();
         scores.resize(shape.heads * pos, 0.0);
-        for head in 0..shape.heads {
-            let kv_head = head / group;
-            let query_head = &q[entry * query + head * head_dim..][..head_dim];
-            kv[0].for_each_row_range(order, layer, layer_bytes, 0, pos, |position, base| {
-                let packed = (base + kv_head * head_dim * 2)..;
-                let dot =
-                    crate::simd::dot_f16_f32(query_head, &storage[packed.start..][..head_dim * 2]);
-                scores[head * pos + position] = dot * scale;
-                Ok(())
-            })?;
-        }
+        kv[0].for_each_row_range(order, layer, layer_bytes, 0, pos, |position, base| {
+            sparse_row_scores(
+                &q[entry * query..][..query],
+                kv[0].layout,
+                &storage[base..base + layer_bytes],
+                shape,
+                group,
+                &mut key_row,
+                &mut row_scores,
+            )?;
+            for head in 0..shape.heads {
+                scores[head * pos + position] = row_scores[head];
+            }
+            Ok(())
+        })?;
         // Pass 2: softmax + weighted sum of V over the selected rows.
         window.fill(0.0);
         for head in 0..shape.heads {
@@ -8096,6 +8145,83 @@ mod tests {
             .kv_layout(68)
             .expect_err("the size cannot be computed");
         assert!(error.to_string().contains("address space"), "{error}");
+    }
+
+    #[test]
+    fn the_sparse_scores_decode_a_q8_0_key_row() {
+        // A 34-byte q8_0 row: the first port read `head_dim * 2` = 64 bytes from it as f16, which
+        // is both the wrong bytes (the block scale is not a sample) and, against a lone row, out
+        // of bounds. The sparse kernel must score the values the cache encoded.
+        let shape = AttnShape {
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 32,
+        };
+        let values: Vec<f32> = (0..32).map(|i| (i as f32 - 16.0) * 0.25).collect();
+        let mut row = vec![0u8; 34];
+        KvLayout::Q8_0.encode(&mut row, &values).expect("encode");
+        let query: Vec<f32> = (0..shape.heads * shape.head_dim)
+            .map(|i| (i as f32 * 0.125 - 1.5).sin())
+            .collect();
+        let mut key_row = vec![0.0; 32];
+        let mut scores = vec![0.0; shape.heads];
+        sparse_row_scores(
+            &query,
+            KvLayout::Q8_0,
+            &row,
+            shape,
+            2,
+            &mut key_row,
+            &mut scores,
+        )
+        .expect("a q8_0 row scores");
+
+        let mut decoded = vec![0.0; 32];
+        KvLayout::Q8_0.decode(&row, &mut decoded).expect("decode");
+        let scale = 1.0 / (shape.head_dim as f32).sqrt();
+        for head in 0..shape.heads {
+            let expected = crate::simd::dot_f32(&query[head * 32..][..32], &decoded[..32]) * scale;
+            assert_eq!(scores[head], expected, "head {head}");
+        }
+
+        // And the f16 reading of the same bytes disagrees, so the test fails if the decode is
+        // ever dropped in favour of the old in-place f16 dot.
+        let mut as_f16 = vec![0u8; 64];
+        as_f16[..34].copy_from_slice(&row);
+        let wrong = crate::simd::dot_f16_f32(&query[..32], &as_f16) * scale;
+        assert_ne!(scores[0], wrong);
+    }
+
+    #[test]
+    fn the_sparse_scores_read_an_f16_key_row_where_it_lies() {
+        let shape = AttnShape {
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 32,
+        };
+        let values: Vec<f32> = (0..32).map(|i| (i as f32 - 16.0) * 0.5).collect();
+        let mut row = vec![0u8; 64];
+        KvLayout::F16.encode(&mut row, &values).expect("encode");
+        let query: Vec<f32> = (0..shape.heads * shape.head_dim)
+            .map(|i| (i as f32 * 0.25).cos())
+            .collect();
+        let mut key_row = vec![0.0; 32];
+        let mut scores = vec![0.0; shape.heads];
+        sparse_row_scores(
+            &query,
+            KvLayout::F16,
+            &row,
+            shape,
+            2,
+            &mut key_row,
+            &mut scores,
+        )
+        .expect("an f16 row scores");
+        let scale = 1.0 / (shape.head_dim as f32).sqrt();
+        for head in 0..shape.heads {
+            let expected = crate::simd::dot_f16_f32(&query[head * 32..][..32], &row) * scale;
+            assert_eq!(scores[head], expected, "head {head}");
+        }
     }
 
     fn tiny_config() -> ModelConfig {
