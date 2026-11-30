@@ -6459,3 +6459,30 @@ multiply per 8 groups — which is a different kernel from this one, not a diffe
 codes. That rewrite is the honest next step, and its cost is the same 1.22x (Q6_K) it always was, so
 it also has to win back the bandwidth before it can win the loop. Q4_K's 1.78x makes it a prefill
 question, and prefill's answer here is already no.
+
+## QK-1 at the engine's batch: the unpack is not one of the streams there — 2026-11-30
+
+The Q6_K split probes ran at `B = 16`, where a band unpacks its row window once for a single tile
+half. Prefill calls the same kernel at `B = 128`, i.e. eight halves against that one unpack, so the
+shares cannot be carried across widths without checking. `bench_q6k_split_at_engine_batch`, one core
+(`taskset -c 2`), release, best of three per arm over two rounds, shape 8960x1536, `rustc 1.99.1`,
+`a358614` plus the probe:
+
+| arm | B=16, 4 copies (45 MB) | B=128, 1 copy (11 MB, L3) |
+|---|---:|---:|
+| real | 11.96 ms | 17.46 ms |
+| unpack skipped | **10.0%** | **0.7%** |
+| epilogue folded | 15.7% | **19.9%** |
+| weight load + `vpbroadcastd` → constant | 23.2% | **27.7%** |
+| all three | 47.8% (1.92x) | **53.9% (2.17x)** |
+
+At the width the engine actually runs, the 6-bit unpack is **not** a stream: it is 0.7% of the band,
+because eight tile halves share one window unpack, where the B=16 probe charged it to a single half.
+The split therefore has two contracts at B=128, not three — the epilogue (~20%) and the scalar weight
+load + broadcast (~28%) — and they still add up (20 + 28 = 48% against 53.9% measured), so neither
+one is hiding the other. The two-stream ceiling is **2.17x** for the band, which is where the
+group-major repack's measured 2.46x inner loop has to be read from.
+
+QK-1 closes as "measured, and the answer moves with the width": the unpack item it was chasing is a
+`B = 16` artifact, and the real lever here is the same weight-load/broadcast pair the Q4_K band priced
+— row-contiguous `i8` weights with a vector activation load, not another unpack trade.
