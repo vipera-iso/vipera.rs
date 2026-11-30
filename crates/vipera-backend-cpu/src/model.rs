@@ -2496,6 +2496,12 @@ fn kv_refinekv_budget(positions: usize) -> usize {
 /// (DisSparse, arXiv 2611.28522). Off unless `VIPERA_PREFILL_SPARSE` is set to `1`, `true`,
 /// `on` or `yes`. Read once.
 fn prefill_sparse_enabled() -> bool {
+    #[cfg(test)]
+    match BENCH_PREFILL_SPARSE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("VIPERA_PREFILL_SPARSE").is_ok_and(|value| {
@@ -2505,6 +2511,22 @@ fn prefill_sparse_enabled() -> bool {
             )
         })
     })
+}
+
+/// What a test forces [`prefill_sparse_enabled`] to: `0` leaves the environment in charge, `1`
+/// forces it off, `2` on. Like [`BENCH_SHARE`], it lets one process check both arms without
+/// changing the environment of the whole test binary.
+#[cfg(test)]
+static BENCH_PREFILL_SPARSE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+fn force_prefill_sparse(sparse: Option<bool>) {
+    let bits = match sparse {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    BENCH_PREFILL_SPARSE.store(bits, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether the TriAttention port skips prefill QK tiles whose max score sits below
@@ -5056,6 +5078,13 @@ fn attend_entries(
     let last = positions.iter().copied().max().unwrap_or(0);
     let lanes = entries.saturating_mul(shape.heads).saturating_mul(last);
 
+    // Prefill-sparse (DisSparse, arXiv 2611.28522): select the top-`N` rows per entry and attend
+    // over them only. Off by default. This has to be decided before the tile: the sparse kernel
+    // changes which rows are folded, not how a shared walk is grouped, so a tile cannot stand in
+    // for it. With the tile first, F16 + the default q-block switch made this switch unreachable.
+    if entries > 1 && prefill_sparse_enabled() {
+        return attend_rows_sparse(q, kv, positions, layer, shape, out);
+    }
     // A prompt chunk asks the same history once per token, with consecutive positions and one KV
     // view between them. One walk of the history over a block of queries reads every K/V row
     // `QBLOCK` times fewer; the rows are then the traffic of the pass rather than its arithmetic.
@@ -5074,11 +5103,6 @@ fn attend_entries(
         && attention_qblock_enabled()
     {
         return attend_runs(q, kv, positions, layer, shape, out);
-    }
-    // Prefill-sparse (DisSparse, arXiv 2611.28522): select the top-`N` rows per entry and attend
-    // over them only. Off by default.
-    if entries > 1 && prefill_sparse_enabled() {
-        return attend_rows_sparse(q, kv, positions, layer, shape, out);
     }
     // Only the entries are split. Splitting a single entry's heads was measured too: at ctx 1024 a
     // decode step went from 45.3 to 48.7 ms, because every worker decodes the same KV rows again and
@@ -8228,6 +8252,106 @@ mod tests {
             let expected = crate::simd::dot_f16_f32(&query[head * 32..][..32], &row) * scale;
             assert_eq!(scores[head], expected, "head {head}");
         }
+    }
+
+    /// With F16 and the default q-block kernel, the tiled early return used to sit in front of the
+    /// sparse dispatch, so the sparse switch was unreachable. The two switches that decide the
+    /// dispatch are pinned through test-only helpers; the KV row order stays on the environment,
+    /// which both the fixture write and the kernels read. The cache makes a top-`N` selection
+    /// unable to agree with a dense walk: the first rows score zero but carry a large V, the rest
+    /// score high with V zero, and the default 128-row budget drops the former.
+    #[test]
+    fn sparse_dispatch_wins_over_the_tiled_kernel_when_enabled() {
+        let shape = AttnShape {
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 32,
+        };
+        let width = shape.kv_heads * shape.head_dim;
+        let query = shape.heads * shape.head_dim;
+        let row = KvLayout::F16.bytes_per_row(width);
+        let bytes_per_token = 2 * 2 * row;
+        let tokens_per_block = 16;
+        let last = 140usize;
+        let table: Vec<u32> = (0..last.div_ceil(tokens_per_block) as u32).collect();
+        let mut storage = vec![0u8; table.len() * tokens_per_block * bytes_per_token];
+        {
+            let mut kv = KvView {
+                storage: &mut storage,
+                table: &table,
+                tokens_per_block,
+                bytes_per_token,
+                layout: KvLayout::F16,
+            };
+            for position in 0..last {
+                let dropped = position < 9;
+                let k = vec![if dropped { 0.0 } else { 1.0 }; width];
+                let v = vec![if dropped { 100.0 } else { 0.0 }; width];
+                kv.write(position, 0, shape, &k, &v).expect("write K/V");
+            }
+        }
+        let kv = KvView {
+            storage: &mut storage,
+            table: &table,
+            tokens_per_block,
+            bytes_per_token,
+            layout: KvLayout::F16,
+        };
+        let reads: Vec<KvRead<'_>> = (0..3).map(|_| KvRead::of(&kv)).collect();
+        let positions = [138usize, 139, 140];
+        let q = vec![1.0_f32; positions.len() * query];
+        let mut sparse = vec![0.0_f32; positions.len() * query];
+        let mut dense = vec![0.0_f32; positions.len() * query];
+        let mut sparse_kernel = vec![0.0_f32; positions.len() * query];
+        let mut tiled_kernel = vec![0.0_f32; positions.len() * query];
+
+        pin_attention_qblock(Some(true));
+        force_prefill_sparse(Some(true));
+        attend_entries(
+            &q,
+            &reads,
+            &positions,
+            0,
+            shape,
+            &mut AttnScratch::default(),
+            &mut sparse,
+        )
+        .expect("sparse dispatch");
+        force_prefill_sparse(Some(false));
+        attend_entries(
+            &q,
+            &reads,
+            &positions,
+            0,
+            shape,
+            &mut AttnScratch::default(),
+            &mut dense,
+        )
+        .expect("tiled dispatch");
+        attend_rows_sparse(&q, &reads, &positions, 0, shape, &mut sparse_kernel)
+            .expect("sparse kernel");
+        attend_runs(&q, &reads, &positions, 0, shape, &mut tiled_kernel).expect("tiled kernel");
+        force_prefill_sparse(None);
+        pin_attention_qblock(None);
+
+        assert_eq!(
+            bits_of(&sparse),
+            bits_of(&sparse_kernel),
+            "the dispatch did not reach the sparse kernel"
+        );
+        assert_eq!(
+            bits_of(&dense),
+            bits_of(&tiled_kernel),
+            "turning sparse off must restore the tiled path bit for bit"
+        );
+        assert!(
+            sparse.iter().all(|value| *value == 0.0),
+            "the selected rows all have a zero V"
+        );
+        assert!(
+            dense.iter().any(|value| *value > 0.0),
+            "the dense path must see the rows the selection drops"
+        );
     }
 
     fn tiny_config() -> ModelConfig {
