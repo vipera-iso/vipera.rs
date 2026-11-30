@@ -49,7 +49,7 @@ use crate::http::{
     Incoming, Request, Transport, read_request, respond, respond_error, respond_error_retry,
     respond_preflight,
 };
-use crate::json::quote;
+use crate::json::{Json, quote};
 use crate::tls::TlsSource;
 
 pub use crate::tls::tls_config;
@@ -1033,6 +1033,8 @@ fn route(
         }
         ("POST", "/v1/chat/completions") => chat(served, stream, request, started),
         ("POST", "/v1/completions") => completions(served, stream, request, started),
+        ("POST", "/tokenize") => tokenize(served, stream, request),
+        ("POST", "/detokenize") => detokenize(served, stream, request),
         ("GET", _) | ("POST", _) | ("PUT", _) | ("DELETE", _) | ("PATCH", _) => {
             respond_error(stream, 404, "not_found", "no such route")?;
             Ok(404)
@@ -1044,10 +1046,140 @@ fn route(
     }
 }
 
+/// A token-route failure: either the caller sent the wrong shape, or the model's tokenizer refused
+/// a value. Keeping the two apart is what lets the HTTP layer answer `400` and `422` differently.
+#[derive(Debug)]
+enum TokenRouteError {
+    Request(String),
+    Tokenizer(ViperaError),
+}
+
+impl TokenRouteError {
+    fn respond(&self, stream: &mut dyn Transport) -> std::io::Result<u16> {
+        match self {
+            Self::Request(message) => respond_error(stream, 400, "invalid_request", message),
+            Self::Tokenizer(error) => match error {
+                // An id outside the vocabulary or text the model cannot encode is the caller's
+                // mistake. Everything else means the tokenizer itself is broken.
+                ViperaError::Unsupported { .. } | ViperaError::InvalidArgument { .. } => {
+                    respond_error(stream, 422, "invalid_request", &error.to_string())
+                }
+                _ => respond_error(stream, 500, "server_error", "tokenizer failed"),
+            },
+        }
+    }
+}
+
+fn respond_token_route(
+    stream: &mut dyn Transport,
+    result: Result<String, TokenRouteError>,
+) -> std::io::Result<u16> {
+    match result {
+        Ok(body) => {
+            respond(stream, 200, "OK", "application/json", &body)?;
+            Ok(200)
+        }
+        Err(error) => error.respond(stream),
+    }
+}
+
+/// Parse one strict JSON object body. Malformed UTF-8 and extra trailing data are refused by the
+/// same rule as the chat routes: never guess what a caller meant.
+fn token_request_json(body: &[u8]) -> Result<Json, TokenRouteError> {
+    let text = std::str::from_utf8(body)
+        .map_err(|_| TokenRouteError::Request("body is not UTF-8".to_owned()))?;
+    Json::parse(text).map_err(TokenRouteError::Request)
+}
+
+fn token_request_text(body: &[u8]) -> Result<String, TokenRouteError> {
+    let json = token_request_json(body)?;
+    json.get("text")
+        .and_then(Json::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| TokenRouteError::Request("\"text\" must be a string".to_owned()))
+}
+
+fn token_request_ids(body: &[u8]) -> Result<Vec<u32>, TokenRouteError> {
+    let json = token_request_json(body)?;
+    let items = json
+        .get("ids")
+        .and_then(Json::as_array)
+        .ok_or_else(|| TokenRouteError::Request("\"ids\" must be an array".to_owned()))?;
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            item.as_u32().ok_or_else(|| {
+                TokenRouteError::Request(format!(
+                    "ids[{index}] must be an integer in 0..={}",
+                    u32::MAX
+                ))
+            })
+        })
+        .collect()
+}
+
+/// The shape both token routes return. `tokens` are the model's vocabulary pieces (byte-fallback
+/// pieces appear as their `<0xNN>` labels), `ids` are the token ids, and `text` is the visible string.
+fn token_response(
+    tokenizer: &Tokenizer,
+    ids: &[u32],
+    text: &str,
+) -> Result<String, TokenRouteError> {
+    let mut pieces = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let piece = tokenizer.vocab().piece(id).ok_or_else(|| {
+            TokenRouteError::Tokenizer(ViperaError::internal(format!(
+                "token id {id} has no vocabulary piece"
+            )))
+        })?;
+        pieces.push(quote(piece));
+    }
+    let numbers: Vec<String> = ids.iter().map(u32::to_string).collect();
+    Ok(format!(
+        r#"{{"text":{},"tokens":[{}],"ids":[{}]}}"#,
+        quote(text),
+        pieces.join(","),
+        numbers.join(",")
+    ))
+}
+
+fn tokenize_body(tokenizer: &Tokenizer, body: &[u8]) -> Result<String, TokenRouteError> {
+    let text = token_request_text(body)?;
+    let ids = tokenizer
+        .encode(&text)
+        .map_err(TokenRouteError::Tokenizer)?;
+    token_response(tokenizer, &ids, &text)
+}
+
+fn detokenize_body(tokenizer: &Tokenizer, body: &[u8]) -> Result<String, TokenRouteError> {
+    let ids = token_request_ids(body)?;
+    let text = tokenizer.decode(&ids).map_err(TokenRouteError::Tokenizer)?;
+    token_response(tokenizer, &ids, &text)
+}
+
+fn tokenize(
+    served: &Served,
+    stream: &mut dyn Transport,
+    request: &Request,
+) -> std::io::Result<u16> {
+    respond_token_route(stream, tokenize_body(&served.tokenizer, &request.body))
+}
+
+fn detokenize(
+    served: &Served,
+    stream: &mut dyn Transport,
+    request: &Request,
+) -> std::io::Result<u16> {
+    respond_token_route(stream, detokenize_body(&served.tokenizer, &request.body))
+}
+
 fn endpoint_name(path: &str) -> &'static str {
     match path {
         "/v1/chat/completions" => "chat_completions",
         "/v1/completions" => "completions",
+        "/tokenize" => "tokenize",
+        "/detokenize" => "detokenize",
         "/v1/models" => "models",
         "/metrics" => "metrics",
         "/health" => "health",
@@ -1348,5 +1480,195 @@ mod tests {
         assert!(out.contains("vipera_request_duration_seconds_bucket{le=\"0.25\"} 1"));
         assert!(out.contains("vipera_request_duration_seconds_bucket{le=\"+Inf\"} 1"));
         assert!(out.contains("vipera_request_duration_seconds_count 1"));
+    }
+
+    fn push_string(out: &mut Vec<u8>, value: &str) {
+        out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+
+    /// A GGUF with one byte-fallback token per byte, so every UTF-8 string has an exact encoding.
+    /// Built here instead of taking a dependency on the conformance fixture builder.
+    fn byte_tokenizer() -> Tokenizer {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes()); // version
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // tensors
+        bytes.extend_from_slice(&2u64.to_le_bytes()); // metadata keys
+
+        push_string(&mut bytes, "tokenizer.ggml.tokens");
+        bytes.extend_from_slice(&9u32.to_le_bytes()); // array
+        bytes.extend_from_slice(&8u32.to_le_bytes()); // string elements
+        bytes.extend_from_slice(&256u64.to_le_bytes());
+        for byte in u8::MIN..=u8::MAX {
+            push_string(&mut bytes, &format!("<0x{byte:02X}>"));
+        }
+
+        push_string(&mut bytes, "tokenizer.ggml.token_type");
+        bytes.extend_from_slice(&9u32.to_le_bytes()); // array
+        bytes.extend_from_slice(&5u32.to_le_bytes()); // i32 elements
+        bytes.extend_from_slice(&256u64.to_le_bytes());
+        for _ in u8::MIN..=u8::MAX {
+            bytes.extend_from_slice(&6i32.to_le_bytes()); // TokenType::Byte
+        }
+
+        let file = GgufFile::parse(&bytes).expect("fixture GGUF");
+        Tokenizer::from_gguf(&file).expect("fixture tokenizer")
+    }
+
+    fn ids_in(body: &str) -> Vec<u32> {
+        Json::parse(body)
+            .expect("response JSON")
+            .get("ids")
+            .and_then(Json::as_array)
+            .expect("ids array")
+            .iter()
+            .map(|value| value.as_u32().expect("u32 id"))
+            .collect()
+    }
+
+    #[test]
+    fn unicode_text_round_trips_through_the_token_routes() {
+        // Byte-fallback vocabulary: no sentencepiece marker or control token, so decode is exact.
+        let tokenizer = byte_tokenizer();
+        for text in [
+            "Xin chào Việt Nam",
+            "😀✨🚀",
+            "你好世界 日本語 한국어",
+            "Tiếng Việt 😀 你好 — ok",
+            "",
+        ] {
+            let body = format!(r#"{{"text":{}}}"#, quote(text));
+            let encoded = tokenize_body(&tokenizer, body.as_bytes()).expect("tokenize");
+            let ids = ids_in(&encoded);
+            let decode_body = format!(
+                r#"{{"ids":[{}]}}"#,
+                ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+            );
+            let decoded = detokenize_body(&tokenizer, decode_body.as_bytes()).expect("detokenize");
+            let parsed = Json::parse(&decoded).expect("response JSON");
+            assert_eq!(
+                parsed.get("text").and_then(Json::as_str),
+                Some(text),
+                "round trip for {text:?}"
+            );
+            let pieces = parsed
+                .get("tokens")
+                .and_then(Json::as_array)
+                .expect("tokens");
+            assert_eq!(pieces.len(), ids.len(), "one vocabulary piece per id");
+            assert!(
+                pieces.iter().all(|piece| piece.as_str().is_some()),
+                "tokens are strings"
+            );
+        }
+    }
+
+    #[test]
+    fn tokenize_refuses_bodies_without_a_text_string() {
+        let tokenizer = byte_tokenizer();
+        let bodies: [&[u8]; 4] = [
+            br#"{"ids":[1]}"#,
+            br#"{"text":42}"#,
+            br#"{"text":"a"} trailing"#,
+            &[0xff],
+        ];
+        for body in bodies {
+            let error = tokenize_body(&tokenizer, body).expect_err("bad text body");
+            assert!(matches!(error, TokenRouteError::Request(_)), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn detokenize_refuses_ids_that_are_not_u32_integers() {
+        let tokenizer = byte_tokenizer();
+        let bodies: [&[u8]; 6] = [
+            br#"{"ids":[1.5]}"#,
+            br#"{"ids":[-1]}"#,
+            br#"{"ids":["1"]}"#,
+            br#"{"ids":[null]}"#,
+            br#"{"ids":[4294967296]}"#,
+            br#"{"text":"hi"}"#,
+        ];
+        for body in bodies {
+            let error = detokenize_body(&tokenizer, body).expect_err("bad ids body");
+            assert!(matches!(error, TokenRouteError::Request(_)), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn an_id_outside_the_vocabulary_is_a_tokenizer_error() {
+        let tokenizer = byte_tokenizer();
+        let error = detokenize_body(&tokenizer, br#"{"ids":[9999]}"#)
+            .expect_err("9999 is outside a 256-piece vocabulary");
+        match error {
+            TokenRouteError::Tokenizer(ViperaError::Unsupported { message }) => {
+                assert!(message.contains("outside the vocabulary"), "{message}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[derive(Default)]
+    struct Captured {
+        written: Vec<u8>,
+    }
+
+    impl std::io::Read for Captured {
+        fn read(&mut self, _out: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Transport for Captured {}
+
+    #[test]
+    fn token_route_errors_map_to_typed_http_responses() {
+        let cases: [(TokenRouteError, &str, &str); 3] = [
+            (
+                TokenRouteError::Request("bad body".to_owned()),
+                "HTTP/1.1 400",
+                "invalid_request",
+            ),
+            (
+                TokenRouteError::Tokenizer(ViperaError::unsupported("no byte token")),
+                "HTTP/1.1 422",
+                "invalid_request",
+            ),
+            (
+                TokenRouteError::Tokenizer(ViperaError::internal("broken")),
+                "HTTP/1.1 500",
+                "server_error",
+            ),
+        ];
+        for (error, status, code) in cases {
+            let mut captured = Captured::default();
+            let returned = error.respond(&mut captured).expect("respond");
+            let response = String::from_utf8(captured.written).expect("ASCII response");
+            assert!(response.starts_with(status), "{response}");
+            let expected_code = format!("\"code\":\"{code}\"");
+            assert!(response.contains(expected_code.as_str()), "{response}");
+            assert_eq!(
+                returned.to_string(),
+                status.rsplit(' ').next().unwrap_or("")
+            );
+        }
+    }
+
+    #[test]
+    fn token_routes_have_their_own_metrics_names() {
+        assert_eq!(endpoint_name("/tokenize"), "tokenize");
+        assert_eq!(endpoint_name("/detokenize"), "detokenize");
     }
 }
