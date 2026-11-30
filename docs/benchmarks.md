@@ -6230,3 +6230,20 @@ Each needs a different contract, and none of them is a tighter loop:
 `NO_WEIGHT_PROBE` was previously reachable only from the Q4_K band; `q6k_tile_rows` now takes the same
 test-only flag (`tiled_no_weight()` folds to `false` outside `cfg(test)`). Both probes read a runtime
 bool, so the "real" arm carries one predictable compare per `dpbusd` that the shipped build does not.
+
+## The Q6_K split is instruction issue, not traffic: same shares from 0.3 MB to 11 MB — 2026-11-30
+
+`bench_q6k_working_set_probe`, branch `perf/q6k-l2-probe` on top of the split probe. Same four arms,
+three working sets, `B = 16`, 3 rounds after a warm-up call, single-threaded kernel:
+
+| set | real | unpack | epilogue | weight load+broadcast | all three |
+|---:|---:|---:|---:|---:|---:|
+| 0.32 MB (L2) | 0.073 / 0.075 ms | 8.1 / 11.9% | 17.7 / 20.0% | 24.1 / 24.2% | 52.4 / 54.1% |
+| 1.29 MB (L2) | 0.296 / 0.295 | 9.2 / 7.1% | 17.2 / 16.0% | 24.2 / 22.2% | 52.0 / 50.8% |
+| 11.29 MB (L3) | 2.711 / 2.854 | 10.3 / 9.7% | 17.7 / 17.7% | 22.4 / 26.1% | 52.2 / 54.1% |
+
+The shares are flat across a 35x working-set change, so the 43-45% is **instruction issue and the
+`dpbusd` chain's feed**, not bandwidth: caching the rows removes none of it. The earlier 43% figure was
+taken at 90 MB (8 copies), where DRAM stalls diluted the shares; in cache they are 51-54%, i.e. a
+~2.1x ceiling for all three, not 1.8x. The weight load + broadcast stays the largest single item at
+every size (22-26%), which is the same instruction pair the Q4_K repack row priced at +29-56%.
