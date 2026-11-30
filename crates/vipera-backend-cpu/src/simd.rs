@@ -3261,7 +3261,7 @@ pub(crate) fn try_q5k_matvec_tiled_range<const B: usize>(
     let blocks = stride / 176;
     let cols = blocks * 256;
     if out.len() != B.saturating_mul(count)
-        || first_row + count > data.len() / stride
+        || first_row.saturating_add(count) > data.len() / stride
         || args
             .xs
             .iter()
@@ -3415,7 +3415,7 @@ pub(crate) fn try_q3k_matvec_tiled_range<const B: usize>(
     let blocks = stride / 110;
     let cols = blocks * 256;
     if out.len() != B.saturating_mul(count)
-        || first_row + count > data.len() / stride
+        || first_row.saturating_add(count) > data.len() / stride
         || xs.iter().any(|x| x.q.len() < cols || x.d.len() < cols / 32)
     {
         return false;
@@ -3806,6 +3806,7 @@ pub(crate) fn try_q4k_matvec_tiled_range<const B: usize>(
     let blocks = stride / 144;
     let cols = blocks * 256;
     if out.len() != B.saturating_mul(count)
+        || first_row.saturating_add(count) > data.len() / stride
         || xs.iter().any(|x| x.q.len() < cols || x.d.len() < cols / 32)
         || sums.iter().any(|s| s.len() < cols / 32)
     {
@@ -3871,6 +3872,7 @@ pub(crate) fn try_q4k_matvec_tiled_range_ymm<const B: usize>(
     let blocks = stride / 144;
     let cols = blocks * 256;
     if out.len() != B.saturating_mul(count)
+        || first_row.saturating_add(count) > data.len() / stride
         || xs.iter().any(|x| x.q.len() < cols || x.d.len() < cols / 32)
         || sums.iter().any(|s| s.len() < cols / 32)
     {
@@ -4489,6 +4491,7 @@ pub(crate) fn try_q4k_matvec_tiled_range_a<const B: usize>(
     let blocks = stride / 144;
     let cols = blocks * 256;
     if out.len() != B.saturating_mul(count)
+        || first_row.saturating_add(count) > data.len() / stride
         || !(0..B).all(|entry| {
             act_a[entry].q().len() >= cols
                 && act_a[entry].scale().len() >= blocks
@@ -4772,6 +4775,7 @@ pub(crate) fn try_q6k_matvec_tiled_range<const B: usize>(
     let blocks = stride / 210;
     let cols = blocks * 256;
     if out.len() != B.saturating_mul(count)
+        || first_row.saturating_add(count) > data.len() / stride
         || xs.iter().any(|x| x.q.len() < cols || x.d.len() < cols / 32)
     {
         return false;
@@ -6611,14 +6615,16 @@ mod tests {
         (actual - expected).abs() <= 2e-4 * (1.0 + expected.abs())
     }
 
-    /// A Q4_K row of `blocks` blocks with random scales and nibbles.
+    /// The tiled Q4_K kernel must agree with the row kernel, including rows on both sides of a
+    /// 32-row window boundary. Both sums finish in a different order, so the documented tolerance
+    /// applies (`1e-3 + 1e-4·|ref|`) rather than bit equality.
     #[test]
     fn tiled_q4k_tile_parity_vs_row_dot() {
-        if !vnni_available() {
+        if !vnni_available() || !vnni512_available() {
             return;
         }
         let mut rng = Rng(0x1112_2222_3333_4444);
-        let rows = 256usize;
+        let rows = 48usize; // straddles the 32-row window
         let cols = 512usize;
         let blocks = cols / 256;
         let data: Vec<u8> = (0..rows).flat_map(|_| q4k_row(&mut rng, blocks)).collect();
@@ -6626,12 +6632,422 @@ mod tests {
         let x: Vec<f32> = (0..cols).map(|_| rng.unit()).collect();
         let xq = QuantizedX::new(&x);
         let sums = crate::quant::x_sums(&x);
-        // Row-by-row reference through the shipped VNNI batch kernel at B=1.
-        for row in [0usize, 17, 128, 255] {
+        let xs = [&xq];
+        let sum_refs = [sums.as_slice()];
+        let mut got = vec![0.0_f32; rows];
+        assert!(try_q4k_matvec_tiled_range(
+            &data, stride, 0, rows, &xs, &sum_refs, &mut got, None,
+        ));
+        for row in [0usize, 17, 31, 32, rows - 1] {
             let row_bytes = &data[row * stride..(row + 1) * stride];
-            // SAFETY: whole blocks, VNNI checked.
+            // SAFETY: whole blocks, VNNI checked above.
             let want = unsafe { q4k_dot(row_bytes, &xq.q, &xq.d, &sums) };
-            assert!(want.is_finite());
+            let tolerance = 1e-3 + 1e-4 * want.abs();
+            assert!(
+                (got[row] - want).abs() <= tolerance,
+                "row {row}: tiled {} vs row {want} (tol {tolerance})",
+                got[row]
+            );
+        }
+    }
+
+    /// One shape shared by the safe-entry refusal tests: one activation tile half, one weight
+    /// window, small enough to build for every dtype in each test.
+    const REFUSAL_B: usize = 16;
+    const REFUSAL_ROWS: usize = 8;
+    const REFUSAL_COLS: usize = 512;
+    const REFUSAL_SENTINEL: f32 = -1234.5;
+
+    struct RefusalFixture {
+        q4: Vec<u8>,
+        q6: Vec<u8>,
+        q3: Vec<u8>,
+        q5: Vec<u8>,
+        q4_stride: usize,
+        q6_stride: usize,
+        q3_stride: usize,
+        q5_stride: usize,
+        xs: Vec<QuantizedX>,
+        sums: Vec<Vec<f32>>,
+        act_a: Vec<TiledActivation>,
+    }
+
+    impl RefusalFixture {
+        fn build() -> Self {
+            let mut rng = Rng(0x5eed_000a_000b_000c);
+            let blocks = REFUSAL_COLS / 256;
+            let source: Vec<Vec<f32>> = (0..REFUSAL_B)
+                .map(|_| (0..REFUSAL_COLS).map(|_| rng.unit()).collect())
+                .collect();
+            let xs = source.iter().map(|x| QuantizedX::new(x)).collect();
+            let sums = source.iter().map(|x| crate::quant::x_sums(x)).collect();
+            let act_a = source.iter().map(|x| TiledActivation::new(x)).collect();
+            Self {
+                q4: (0..REFUSAL_ROWS)
+                    .flat_map(|_| q4k_row(&mut rng, blocks))
+                    .collect(),
+                q6: (0..REFUSAL_ROWS)
+                    .flat_map(|_| q6k_row(&mut rng, blocks))
+                    .collect(),
+                q3: (0..REFUSAL_ROWS)
+                    .flat_map(|_| q3k_row(&mut rng, blocks))
+                    .collect(),
+                q5: (0..REFUSAL_ROWS)
+                    .flat_map(|_| q5k_row(&mut rng, blocks))
+                    .collect(),
+                q4_stride: blocks * 144,
+                q6_stride: blocks * 210,
+                q3_stride: blocks * 110,
+                q5_stride: blocks * 176,
+                xs,
+                sums,
+                act_a,
+            }
+        }
+
+        fn xs(&self) -> [&QuantizedX; REFUSAL_B] {
+            std::array::from_fn(|e| &self.xs[e])
+        }
+
+        fn sums(&self) -> [&[f32]; REFUSAL_B] {
+            std::array::from_fn(|e| self.sums[e].as_slice())
+        }
+
+        fn acts(&self) -> [&TiledActivation; REFUSAL_B] {
+            std::array::from_fn(|e| &self.act_a[e])
+        }
+    }
+
+    /// A refusal is the typed `false` of the safe entry: no panic and no write into `out`.
+    fn assert_refused(refused: bool, out: &[f32]) {
+        assert!(!refused, "a safe entry accepted an invalid shape");
+        assert!(
+            out.iter().all(|v| *v == REFUSAL_SENTINEL),
+            "a refused call wrote to out"
+        );
+    }
+
+    #[test]
+    fn tiled_try_entries_refuse_wrong_output_length() {
+        if !vnni512_available() {
+            return;
+        }
+        let f = RefusalFixture::build();
+        let mut valid = vec![REFUSAL_SENTINEL; REFUSAL_B * REFUSAL_ROWS];
+        // Prove every fixture is one the kernel takes, so a refusal below cannot be the CPU gate or
+        // an activation slice that is too short.
+        assert!(try_q4k_matvec_tiled_range(
+            &f.q4,
+            f.q4_stride,
+            0,
+            REFUSAL_ROWS,
+            &f.xs(),
+            &f.sums(),
+            &mut valid,
+            None
+        ));
+        assert!(try_q6k_matvec_tiled_range(
+            &f.q6,
+            f.q6_stride,
+            0,
+            REFUSAL_ROWS,
+            &f.xs(),
+            &mut valid,
+            None
+        ));
+        assert!(try_q3k_matvec_tiled_range(
+            &f.q3,
+            f.q3_stride,
+            0,
+            REFUSAL_ROWS,
+            &f.xs(),
+            &mut valid,
+            None
+        ));
+        assert!(try_q5k_matvec_tiled_range(
+            &f.q5,
+            f.q5_stride,
+            0,
+            REFUSAL_ROWS,
+            Q5kArgs {
+                xs: &f.xs(),
+                sums: &f.sums(),
+            },
+            &mut valid,
+            None
+        ));
+        assert!(try_q4k_matvec_tiled_range_a(
+            &f.q4,
+            f.q4_stride,
+            0,
+            REFUSAL_ROWS,
+            &f.acts(),
+            &mut valid
+        ));
+
+        for len in [REFUSAL_B * REFUSAL_ROWS - 1, REFUSAL_B * REFUSAL_ROWS + 1] {
+            let mut out = vec![REFUSAL_SENTINEL; len];
+            assert_refused(
+                try_q4k_matvec_tiled_range(
+                    &f.q4,
+                    f.q4_stride,
+                    0,
+                    REFUSAL_ROWS,
+                    &f.xs(),
+                    &f.sums(),
+                    &mut out,
+                    None,
+                ),
+                &out,
+            );
+            assert_refused(
+                try_q6k_matvec_tiled_range(
+                    &f.q6,
+                    f.q6_stride,
+                    0,
+                    REFUSAL_ROWS,
+                    &f.xs(),
+                    &mut out,
+                    None,
+                ),
+                &out,
+            );
+            assert_refused(
+                try_q3k_matvec_tiled_range(
+                    &f.q3,
+                    f.q3_stride,
+                    0,
+                    REFUSAL_ROWS,
+                    &f.xs(),
+                    &mut out,
+                    None,
+                ),
+                &out,
+            );
+            assert_refused(
+                try_q5k_matvec_tiled_range(
+                    &f.q5,
+                    f.q5_stride,
+                    0,
+                    REFUSAL_ROWS,
+                    Q5kArgs {
+                        xs: &f.xs(),
+                        sums: &f.sums(),
+                    },
+                    &mut out,
+                    None,
+                ),
+                &out,
+            );
+            assert_refused(
+                try_q4k_matvec_tiled_range_a(
+                    &f.q4,
+                    f.q4_stride,
+                    0,
+                    REFUSAL_ROWS,
+                    &f.acts(),
+                    &mut out,
+                ),
+                &out,
+            );
+        }
+    }
+
+    #[test]
+    fn tiled_try_entries_refuse_zero_and_misaligned_stride() {
+        if !vnni512_available() {
+            return;
+        }
+        let f = RefusalFixture::build();
+        let mut out = vec![REFUSAL_SENTINEL; REFUSAL_B * REFUSAL_ROWS];
+        for stride in [0, f.q4_stride - 1] {
+            assert_refused(
+                try_q4k_matvec_tiled_range(
+                    &f.q4,
+                    stride,
+                    0,
+                    REFUSAL_ROWS,
+                    &f.xs(),
+                    &f.sums(),
+                    &mut out,
+                    None,
+                ),
+                &out,
+            );
+            assert_refused(
+                try_q4k_matvec_tiled_range_a(&f.q4, stride, 0, REFUSAL_ROWS, &f.acts(), &mut out),
+                &out,
+            );
+        }
+        for stride in [0, f.q6_stride - 1] {
+            assert_refused(
+                try_q6k_matvec_tiled_range(&f.q6, stride, 0, REFUSAL_ROWS, &f.xs(), &mut out, None),
+                &out,
+            );
+        }
+        for stride in [0, f.q3_stride - 1] {
+            assert_refused(
+                try_q3k_matvec_tiled_range(&f.q3, stride, 0, REFUSAL_ROWS, &f.xs(), &mut out, None),
+                &out,
+            );
+        }
+        for stride in [0, f.q5_stride - 1] {
+            assert_refused(
+                try_q5k_matvec_tiled_range(
+                    &f.q5,
+                    stride,
+                    0,
+                    REFUSAL_ROWS,
+                    Q5kArgs {
+                        xs: &f.xs(),
+                        sums: &f.sums(),
+                    },
+                    &mut out,
+                    None,
+                ),
+                &out,
+            );
+        }
+    }
+
+    #[test]
+    fn tiled_try_entries_refuse_zero_batch() {
+        if !vnni512_available() {
+            return;
+        }
+        let f = RefusalFixture::build();
+        let xs: [&QuantizedX; 0] = [];
+        let sums: [&[f32]; 0] = [];
+        let acts: [&TiledActivation; 0] = [];
+        let mut out: [f32; 0] = [];
+        assert!(!try_q4k_matvec_tiled_range::<0>(
+            &f.q4,
+            f.q4_stride,
+            0,
+            REFUSAL_ROWS,
+            &xs,
+            &sums,
+            &mut out,
+            None
+        ));
+        assert!(!try_q4k_matvec_tiled_range_a::<0>(
+            &f.q4,
+            f.q4_stride,
+            0,
+            REFUSAL_ROWS,
+            &acts,
+            &mut out
+        ));
+        assert!(!try_q6k_matvec_tiled_range::<0>(
+            &f.q6,
+            f.q6_stride,
+            0,
+            REFUSAL_ROWS,
+            &xs,
+            &mut out,
+            None
+        ));
+        assert!(!try_q3k_matvec_tiled_range::<0>(
+            &f.q3,
+            f.q3_stride,
+            0,
+            REFUSAL_ROWS,
+            &xs,
+            &mut out,
+            None
+        ));
+        assert!(!try_q5k_matvec_tiled_range::<0>(
+            &f.q5,
+            f.q5_stride,
+            0,
+            REFUSAL_ROWS,
+            Q5kArgs {
+                xs: &xs,
+                sums: &sums,
+            },
+            &mut out,
+            None
+        ));
+    }
+
+    #[test]
+    fn tiled_try_entries_refuse_rows_outside_the_weight_buffer() {
+        if !vnni512_available() {
+            return;
+        }
+        let f = RefusalFixture::build();
+        let mut out = vec![REFUSAL_SENTINEL; REFUSAL_B * REFUSAL_ROWS];
+        let q4 = |data: &[u8], first: usize, count: usize, out: &mut [f32]| {
+            try_q4k_matvec_tiled_range(
+                data,
+                f.q4_stride,
+                first,
+                count,
+                &f.xs(),
+                &f.sums(),
+                out,
+                None,
+            )
+        };
+        let q6 = |data: &[u8], first: usize, count: usize, out: &mut [f32]| {
+            try_q6k_matvec_tiled_range(data, f.q6_stride, first, count, &f.xs(), out, None)
+        };
+        let q3 = |data: &[u8], first: usize, count: usize, out: &mut [f32]| {
+            try_q3k_matvec_tiled_range(data, f.q3_stride, first, count, &f.xs(), out, None)
+        };
+        let q5 = |data: &[u8], first: usize, count: usize, out: &mut [f32]| {
+            try_q5k_matvec_tiled_range(
+                data,
+                f.q5_stride,
+                first,
+                count,
+                Q5kArgs {
+                    xs: &f.xs(),
+                    sums: &f.sums(),
+                },
+                out,
+                None,
+            )
+        };
+        let q4a = |data: &[u8], first: usize, count: usize, out: &mut [f32]| {
+            try_q4k_matvec_tiled_range_a(data, f.q4_stride, first, count, &f.acts(), out)
+        };
+        // A buffer one row short, `first_row` past the end, and an overflowing `first_row + count`:
+        // all must refuse instead of reading past the weights or panicking on overflow.
+        for (data, first, count) in [
+            (&f.q4[..f.q4.len() - f.q4_stride], 0, REFUSAL_ROWS),
+            (&f.q4[..], REFUSAL_ROWS, 1),
+            (&f.q4[..], usize::MAX, 2),
+        ] {
+            assert_refused(q4(data, first, count, &mut out), &out);
+        }
+        for (data, first, count) in [
+            (&f.q6[..f.q6.len() - f.q6_stride], 0, REFUSAL_ROWS),
+            (&f.q6[..], REFUSAL_ROWS, 1),
+            (&f.q6[..], usize::MAX, 2),
+        ] {
+            assert_refused(q6(data, first, count, &mut out), &out);
+        }
+        for (data, first, count) in [
+            (&f.q3[..f.q3.len() - f.q3_stride], 0, REFUSAL_ROWS),
+            (&f.q3[..], REFUSAL_ROWS, 1),
+            (&f.q3[..], usize::MAX, 2),
+        ] {
+            assert_refused(q3(data, first, count, &mut out), &out);
+        }
+        for (data, first, count) in [
+            (&f.q5[..f.q5.len() - f.q5_stride], 0, REFUSAL_ROWS),
+            (&f.q5[..], REFUSAL_ROWS, 1),
+            (&f.q5[..], usize::MAX, 2),
+        ] {
+            assert_refused(q5(data, first, count, &mut out), &out);
+        }
+        for (data, first, count) in [
+            (&f.q4[..f.q4.len() - f.q4_stride], 0, REFUSAL_ROWS),
+            (&f.q4[..], REFUSAL_ROWS, 1),
+            (&f.q4[..], usize::MAX, 2),
+        ] {
+            assert_refused(q4a(data, first, count, &mut out), &out);
         }
     }
 
@@ -8689,6 +9105,21 @@ mod tests {
                 );
             }
         }
+        // Still under the override, prove the safe 256-bit entry refuses a row window past the
+        // weight buffer before the kernel can read outside it.
+        let mut refused = vec![REFUSAL_SENTINEL; 4 * rows.len()];
+        assert_refused(
+            try_q4k_matvec_tiled_range_ymm::<4>(
+                &data[..data.len() - stride],
+                stride,
+                0,
+                rows.len(),
+                &xq,
+                &sum_refs,
+                &mut refused,
+            ),
+            &refused,
+        );
         YMM_OVERRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
