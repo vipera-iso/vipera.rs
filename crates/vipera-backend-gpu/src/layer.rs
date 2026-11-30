@@ -99,6 +99,16 @@ pub fn split_enabled() -> bool {
 /// Positions per block in the split kernel.
 pub(crate) const SPLIT_CHUNK: usize = 128;
 
+/// Whether the per-head decode kernel can run this shape.
+///
+/// Its reduction shuffles a full warp (`__shfl_down_sync(0xffffffff, ...)`), so `head_dim` has to be
+/// a whole number of warps; a ragged head width makes the last warp's inactive lanes join the
+/// shuffle. The shared and split arms require the same thing, so a model with such a head width has
+/// no GPU attention kernel and must be rejected before the launch.
+pub(crate) fn attention_supported(shape: LayerShape) -> bool {
+    shape.head_dim >= 32 && shape.head_dim.is_multiple_of(32)
+}
+
 /// Shortest history worth a second launch (the combine pass costs a few microseconds).
 pub(crate) const SPLIT_MIN: usize = 512;
 
@@ -643,6 +653,21 @@ mod tests {
             ..qwen3_14b(4096)
         };
         assert!(!shares(ragged));
+    }
+
+    #[test]
+    fn the_decode_kernel_rejects_a_ragged_head_width() {
+        assert!(attention_supported(qwen3_14b(4096)));
+        let ragged = LayerShape {
+            head_dim: 100,
+            ..qwen3_14b(4096)
+        };
+        assert!(!attention_supported(ragged));
+        let narrow = LayerShape {
+            head_dim: 16,
+            ..qwen3_14b(4096)
+        };
+        assert!(!attention_supported(narrow));
     }
 
     #[test]
