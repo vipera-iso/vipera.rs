@@ -3753,10 +3753,91 @@ pub(crate) fn try_q4k_matvec_tiled_range<const B: usize>(
     {
         return false;
     }
+    let live = if q4k_live_repack_enabled() && first_row + count <= data.len() / stride {
+        Some(q4k_live_repack(data, stride))
+    } else {
+        None
+    };
     // SAFETY: vnni512_available checked the CPU and the lengths above match
     // the kernel's contract.
-    unsafe { q4k_matvec_tiled_range(data, stride, first_row, count, xs, sums, out, tile) };
+    unsafe {
+        q4k_matvec_tiled_range(
+            data,
+            stride,
+            first_row,
+            count,
+            xs,
+            sums,
+            out,
+            tile,
+            live.as_deref(),
+        )
+    };
     true
+}
+
+/// Whether the live Q4_K repack is on: `VIPERA_Q4K_REPACK`, default off.
+///
+/// The pack holds each 256-value block's nibbles unpacked to one `u8` per weight: 256 bytes per
+/// 144-byte block, 1.78x the weight bytes. It is bit-identical to the shipped kernel — the unpack is
+/// exact, so moving it out of the per-token loop changes no sum — and it exists to price the
+/// bandwidth that the wider layout costs on a streaming path.
+pub(crate) fn q4k_live_repack_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VIPERA_Q4K_REPACK")
+            .ok()
+            .is_some_and(|value| {
+                let value = value.trim();
+                !value.is_empty() && value != "0"
+            })
+    })
+}
+
+/// A Q4_K matrix with its nibbles unpacked to one `u8` per weight, block-major:
+/// `w[(b * rows + r) * 256 + v]`, the layout `q4k_tiled_band` reads.
+pub(crate) struct Q4KLiveRepack {
+    pub(crate) blocks: usize,
+    pub(crate) rows: usize,
+    pub(crate) w: Vec<u8>,
+}
+
+/// Unpack every block of `data` (`rows` rows of `stride` bytes) once.
+fn pack_q4k_live(data: &[u8], stride: usize, rows: usize) -> Q4KLiveRepack {
+    let blocks = stride / 144;
+    let mut w = vec![0_u8; blocks * rows * 256];
+    for b in 0..blocks {
+        for r in 0..rows {
+            let block = &data[r * stride + b * 144..][..144];
+            let wrow = &mut w[(b * rows + r) * 256..][..256];
+            for j in 0..4 {
+                let packed = &block[16 + j * 32..][..32];
+                for (i, byte) in packed.iter().enumerate() {
+                    wrow[j * 64 + i] = byte & 0x0f;
+                    wrow[j * 64 + 32 + i] = byte >> 4;
+                }
+            }
+        }
+    }
+    Q4KLiveRepack { blocks, rows, w }
+}
+
+/// The repack of the matrix at `data`, built on first use and kept for every later token.
+fn q4k_live_repack(data: &[u8], stride: usize) -> std::sync::Arc<Q4KLiveRepack> {
+    type Cache = std::sync::Mutex<
+        std::collections::HashMap<(usize, usize, usize), std::sync::Arc<Q4KLiveRepack>>,
+    >;
+    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let key = (data.as_ptr() as usize, data.len(), stride);
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(hit) = map.get(&key) {
+        return std::sync::Arc::clone(hit);
+    }
+    let rows = data.len() / stride;
+    let packed = std::sync::Arc::new(pack_q4k_live(data, stride, rows));
+    map.insert(key, std::sync::Arc::clone(&packed));
+    packed
 }
 
 /// Whether the 256-bit band runs: AVX2, no 512-bit VNNI tile, and no `VIPERA_TILED_AVX2=0`.
@@ -4165,6 +4246,7 @@ unsafe fn q4k_tiled_matvec_worker<const B: usize>(
     dxs: &[f32],
     sumt: &[f32],
     out: &mut [f32],
+    repack: Option<&Q4KLiveRepack>,
 ) {
     // SAFETY: the caller validated the lengths the module contract describes; every load below
     // stays inside the rows, blocks, and activation slices.
@@ -4180,7 +4262,16 @@ unsafe fn q4k_tiled_matvec_worker<const B: usize>(
         debug_assert!(halves <= MAX_HALVES);
         let stride_cols = halves * COLS;
         let blocks = stride / 144;
-        let mut wq = vec![0_u8; ROW_WIN * 256];
+        if let Some(repack) = repack {
+            debug_assert_eq!(repack.blocks, blocks);
+            debug_assert!(first_row + count <= repack.rows);
+        }
+        // With a live repack the unpack below has nothing to do, so its row is not built.
+        let mut wq = if repack.is_some() {
+            Vec::new()
+        } else {
+            vec![0_u8; ROW_WIN * 256]
+        };
         let mut scales = vec![[0_i32; 8]; ROW_WIN];
         let mut mins = vec![[0_i32; 8]; ROW_WIN];
         // `d * scale` and `dmin * min` are fixed for a row and sub-block once the block is read, and
@@ -4252,7 +4343,7 @@ unsafe fn q4k_tiled_matvec_worker<const B: usize>(
                         scale_f[r][s] = dvec[r] * f32::from(scale);
                         min_f[r][s] = dminvec[r] * f32::from(min);
                     }
-                    if !no_unpack {
+                    if !no_unpack && repack.is_none() {
                         let wrow = wq.as_mut_ptr().add(r * 256);
                         for j in 0..4 {
                             let packed =
@@ -4264,7 +4355,15 @@ unsafe fn q4k_tiled_matvec_worker<const B: usize>(
                         }
                     }
                 }
-                let wq_ptr = wq.as_ptr();
+                // The repack holds each row's 256 codes at `(b * rows + r) * 256`, the same
+                // addresses the unpack above would have written, for every row of the window.
+                let wq_ptr = match repack {
+                    Some(repack) => repack
+                        .w
+                        .as_ptr()
+                        .add((b * repack.rows + first_row + win) * 256),
+                    None => wq.as_ptr(),
+                };
                 for half in 0..halves {
                     let half_act = act.as_ptr().add((b * halves + half) * 64 * COLS * 4);
                     let dxs_ptr = dxs.as_ptr().add((b * halves + half) * 8 * COLS);
@@ -4361,6 +4460,7 @@ pub(crate) unsafe fn q4k_matvec_tiled_range<const B: usize>(
     sums: &[&[f32]; B],
     out: &mut [f32],
     tile: Option<&SharedTile>,
+    repack: Option<&Q4KLiveRepack>,
 ) {
     unsafe {
         const COLS: usize = 16;
@@ -4402,7 +4502,9 @@ pub(crate) unsafe fn q4k_matvec_tiled_range<const B: usize>(
                 }
             }
         }
-        q4k_tiled_matvec_worker::<B>(data, stride, first_row, count, act, &dxs, &sumt, out);
+        q4k_tiled_matvec_worker::<B>(
+            data, stride, first_row, count, act, &dxs, &sumt, out, repack,
+        );
     }
 }
 
@@ -4491,7 +4593,8 @@ pub(crate) unsafe fn q4k_matvec_tiled_range_a<const B: usize>(
                 }
             }
         }
-        q4k_tiled_matvec_worker::<B>(data, stride, first_row, count, &act, &dxs, &sumt, out);
+        // The W-1a band keeps the per-call unpack: the repack is measured on the per-32 path.
+        q4k_tiled_matvec_worker::<B>(data, stride, first_row, count, &act, &dxs, &sumt, out, None);
     }
 }
 
@@ -4717,10 +4820,101 @@ pub(crate) fn try_q6k_matvec_tiled_range<const B: usize>(
     {
         return false;
     }
+    let live = if q6k_live_repack_enabled() && first_row + count <= data.len() / stride {
+        Some(q6k_live_repack(data, stride))
+    } else {
+        None
+    };
     // SAFETY: vnni512_available checked the CPU and the lengths above match
     // the kernel's contract.
-    unsafe { q6k_matvec_tiled_range(data, stride, first_row, count, xs, out, tile) };
+    unsafe {
+        q6k_matvec_tiled_range(
+            data,
+            stride,
+            first_row,
+            count,
+            xs,
+            out,
+            tile,
+            live.as_deref(),
+        )
+    };
     true
+}
+
+/// Whether the live Q6_K repack is on: `VIPERA_Q6K_REPACK`, default off.
+///
+/// It is bit-identical to the shipped kernel — the pack only moves the six-bit unpack out of the
+/// per-token loop, it does not regroup a sum — so the switch is for memory, not for results: the
+/// repack costs 256 bytes per 210-byte block, 1.22x the weight bytes, per Q6_K matrix.
+pub(crate) fn q6k_live_repack_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VIPERA_Q6K_REPACK")
+            .ok()
+            .is_some_and(|value| {
+                let value = value.trim();
+                !value.is_empty() && value != "0"
+            })
+    })
+}
+
+/// A Q6_K matrix with its six-bit codes unpacked to one `u8` per weight, block-major:
+/// `w[(b * rows + r) * 256 + v]`, the layout `q6k_tile_rows` reads.
+pub(crate) struct Q6KLiveRepack {
+    pub(crate) blocks: usize,
+    pub(crate) rows: usize,
+    pub(crate) w: Vec<u8>,
+}
+
+/// Unpack every block of `data` (`rows` rows of `stride` bytes) once.
+fn pack_q6k_live(data: &[u8], stride: usize, rows: usize) -> Q6KLiveRepack {
+    let blocks = stride / 210;
+    let mut w = vec![0_u8; blocks * rows * 256];
+    for b in 0..blocks {
+        for r in 0..rows {
+            let block = &data[r * stride + b * 210..][..210];
+            let wrow = &mut w[(b * rows + r) * 256..][..256];
+            for half in 0..2 {
+                let ql = &block[half * 64..][..64];
+                let qh = &block[128 + half * 32..][..32];
+                for l in 0..32 {
+                    let lo = ql[l];
+                    let hi = ql[32 + l];
+                    let h = qh[l];
+                    let base = half * 128 + l;
+                    // The same four stores the per-call unpack makes, in the same order.
+                    wrow[base] = (lo & 0x0f) | ((h & 0x03) << 4);
+                    wrow[base + 32] = (hi & 0x0f) | (((h >> 2) & 0x03) << 4);
+                    wrow[base + 64] = (lo >> 4) | (((h >> 4) & 0x03) << 4);
+                    wrow[base + 96] = (hi >> 4) | (((h >> 6) & 0x03) << 4);
+                }
+            }
+        }
+    }
+    Q6KLiveRepack { blocks, rows, w }
+}
+
+/// The repack of the matrix at `data`, built on first use and kept for every later token.
+///
+/// Keyed by the slice's address and length plus the stride. A tensor is one address range for the
+/// life of the process here (`WeightSource` owns the mapping), so the key pins one matrix; the
+/// length and stride are in it so a reused address cannot pass for another shape.
+fn q6k_live_repack(data: &[u8], stride: usize) -> std::sync::Arc<Q6KLiveRepack> {
+    type Cache = std::sync::Mutex<
+        std::collections::HashMap<(usize, usize, usize), std::sync::Arc<Q6KLiveRepack>>,
+    >;
+    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let key = (data.as_ptr() as usize, data.len(), stride);
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(hit) = map.get(&key) {
+        return std::sync::Arc::clone(hit);
+    }
+    let rows = data.len() / stride;
+    let packed = std::sync::Arc::new(pack_q6k_live(data, stride, rows));
+    map.insert(key, std::sync::Arc::clone(&packed));
+    packed
 }
 
 /// Tiled Q6_K matvec range, the Q6_K twin of [`q4k_matvec_tiled_range`]:
@@ -4736,6 +4930,7 @@ pub(crate) fn try_q6k_matvec_tiled_range<const B: usize>(
 /// every `xs[e].d` one entry per 32-value group, and the CPU must support
 /// AVX-512F/BW/VNNI (the caller checks via [`vnni512_available`]).
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
     data: &[u8],
     stride: usize,
@@ -4744,6 +4939,7 @@ pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
     xs: &[&QuantizedX; B],
     out: &mut [f32],
     tile: Option<&SharedTile>,
+    repack: Option<&Q6KLiveRepack>,
 ) {
     // SAFETY: the module contract above; every load below stays inside the
     // rows, blocks, and activation slices the caller validated.
@@ -4758,7 +4954,16 @@ pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
         let no_epi = tiled_no_epi();
         let no_unpack = tiled_no_unpack();
         let no_weight = tiled_no_weight();
-        let mut wq = vec![0_u8; ROW_WIN * 256];
+        if let Some(repack) = repack {
+            debug_assert_eq!(repack.blocks, blocks);
+            debug_assert!(first_row + count <= repack.rows);
+        }
+        // With a live repack the unpack below has nothing to do, so the scratch row is not built.
+        let mut wq = if repack.is_some() {
+            Vec::new()
+        } else {
+            vec![0_u8; ROW_WIN * 256]
+        };
         // `d * scale` per 16-value group and row, group-major so a band reads one contiguous run.
         let mut coef = [[0.0_f32; ROW_WIN]; 16];
         // Activation tile for every block, built once and reused by every row window.
@@ -4838,6 +5043,9 @@ pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
                     if no_unpack {
                         continue;
                     }
+                    if repack.is_some() {
+                        continue;
+                    }
                     let wrow = wq.as_mut_ptr().add(r * 256);
                     for half in 0..2 {
                         let ql = block.add(half * 64);
@@ -4854,7 +5062,15 @@ pub(crate) unsafe fn q6k_matvec_tiled_range<const B: usize>(
                         }
                     }
                 }
-                let wq_ptr = wq.as_ptr();
+                // The repack stores each row's 256 codes at `(b * rows + r) * 256`, so a window's
+                // band is one contiguous run — the same addresses `wq` holds, without the rebuild.
+                let wq_ptr = match repack {
+                    Some(repack) => repack
+                        .w
+                        .as_ptr()
+                        .add((b * repack.rows + first_row + win) * 256),
+                    None => wq.as_ptr(),
+                };
                 for col_half in 0..halves {
                     let at = b * halves + col_half;
                     let tile = Q6TileHalf {
@@ -6315,7 +6531,30 @@ mod tests {
         let sums: [&[f32]; 16] = std::array::from_fn(|e| sums_vec[e].as_slice());
         let mut got = vec![0.0_f32; 16 * rows];
         // SAFETY: whole blocks, VNNI-512 checked above.
-        unsafe { q4k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &sums, &mut got, None) };
+        unsafe {
+            q4k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &sums, &mut got, None, None)
+        };
+        // The live i8 repack is the same nibbles, unpacked once instead of per call: same bits.
+        let mut repacked = vec![0.0_f32; got.len()];
+        let live = pack_q4k_live(&data, stride, rows);
+        unsafe {
+            q4k_matvec_tiled_range::<16>(
+                &data,
+                stride,
+                0,
+                rows,
+                &xs,
+                &sums,
+                &mut repacked,
+                None,
+                Some(&live),
+            )
+        };
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            repacked.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "the Q4_K repack arm is the shipped kernel's bits"
+        );
         let mut totals = [0.0_f32; 16];
         for row in 0..rows {
             let row_bytes = &data[row * stride..(row + 1) * stride];
@@ -6404,7 +6643,9 @@ mod tests {
         let sums: [&[f32]; 16] = std::array::from_fn(|e| sums_vec[e].as_slice());
         let mut got = vec![0.0_f32; 16 * rows];
         // SAFETY: whole blocks, VNNI-512 checked above.
-        unsafe { q4k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &sums, &mut got, None) };
+        unsafe {
+            q4k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &sums, &mut got, None, None)
+        };
         let mut worst_abs = 0.0_f32;
         let mut worst_rel = 0.0_f32;
         let mut sum_rel = 0.0_f64;
@@ -6692,7 +6933,27 @@ mod tests {
         let xs: [&QuantizedX; 16] = std::array::from_fn(|e| &xs_vec[e]);
         let mut got = vec![0.0_f32; 16 * rows];
         // SAFETY: whole blocks, VNNI-512 checked above.
-        unsafe { q6k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &mut got, None) };
+        unsafe { q6k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &mut got, None, None) };
+        // The live repack is the same codes, unpacked once instead of per call: same bits.
+        let mut repacked = vec![0.0_f32; got.len()];
+        let live = pack_q6k_live(&data, stride, rows);
+        unsafe {
+            q6k_matvec_tiled_range::<16>(
+                &data,
+                stride,
+                0,
+                rows,
+                &xs,
+                &mut repacked,
+                None,
+                Some(&live),
+            )
+        };
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            repacked.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "the repack arm is the shipped kernel's bits"
+        );
         let mut totals = [0.0_f32; 16];
         for row in 0..rows {
             let row_bytes = &data[row * stride..(row + 1) * stride];

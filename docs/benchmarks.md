@@ -6269,3 +6269,37 @@ already points at — for Q4_K the equivalent pair was priced at +29-56%, here t
 worth up to 2.46x. The cost is the same as ADR-008's: 256 bytes of repacked `i8` per 210-byte block,
 1.22x the bytes, traded against a streaming budget that matters for Q4_K's 1112 M parameters but not
 for Q6_K's 198 M.
+
+### 2026-11-30 — a live repack of the unpack, Q6_K and Q4_K (`VIPERA_Q6K_REPACK`, `VIPERA_Q4K_REPACK`)
+
+The split probes priced the unpack at 7.4% of the Q6_K tile and asked what a repacked layout would
+buy. This is the real kernel: both types now keep a matrix-wide copy of their codes at one `u8` per
+weight — `w[(b * rows + r) * 256 + v]`, the exact addresses the per-call unpack writes — built on the
+first product of a tensor and reused by every later token, so the unpack leaves the token loop. The
+scales, the `dpbusd` band and the epilogue are the shipped ones, untouched. Bit-identical to the
+shipped kernel by construction (`q4k` and `q6k` arms assert `to_bits()` equality in
+`q4k_matvec_tiled_matches...` and the Q6_K tiled test), and 40 greedy tokens come out the same text.
+
+Both switches are off. The measurements say the repack loses, and they say why:
+
+| arm | shipped | repacked | delta |
+|---|---:|---:|---:|
+| Q6_K, decode 4096, step ms | 59.88 / 59.79 / 59.25 / 63.48 / 58.45 | 60.30 / 62.23 / 64.91 / 63.29 | +5.9% (median) |
+| Q4_K, decode 4096, step ms | 60.96 / 64.53 | 64.82 / 67.42 | +5.3% |
+| Q4_K, prefill chunk ms (1024 tokens) | 567.4 / 574.3 / 574.4 | 664.9 / 662.0 / 670.4 | +17% |
+| Q4_K section inside the chunk | 420.9 / 427.0 / 425.4 | 515.8 / 513.6 / 523.6 | +22% |
+
+The unpack is not what the split probe's arithmetic suggested it was, because the unpack is not the
+thing the weight stream pays for. Decode and prefill both stream the weights every token, and the
+repack makes that stream 256/210 = 1.22x wider for Q6_K and 256/144 = 1.78x wider for Q4_K. Replacing
+a few ALU ops per 4 weights with 22-78% more bytes is a loss on a bandwidth-bound path, and the
+split probe's own working-set sweep said the same thing from the other side: the Q6_K shares barely
+moved from 0.32 MB to 11.29 MB, so the kernel is issue-bound on unpack and weight-load instructions,
+but the *bytes* still have to come from somewhere, and the repack adds them.
+
+So the 2.46x ceiling is still standing, and this path does not reach it: the ceiling assumed the
+group-major layout — 64-byte weight loads, lanes holding different 16-value groups, one scale
+multiply per 8 groups — which is a different kernel from this one, not a different store of the same
+codes. That rewrite is the honest next step, and its cost is the same 1.22x (Q6_K) it always was, so
+it also has to win back the bandwidth before it can win the loop. Q4_K's 1.78x makes it a prefill
+question, and prefill's answer here is already no.
