@@ -6,14 +6,19 @@
 //!
 //! Policies apply in a fixed order: repetition penalty, temperature, top-k, top-p, min-p. A
 //! temperature of `0` means greedy and skips every other filter, matching the CLI contract.
+//!
+//! Grammar-constrained decoding is a separate layer: [`Grammar`] parses GBNF, [`GrammarState`] is
+//! the cursor of one sequence, [`TokenMask`] turns that cursor into a per-id allow list, and
+//! [`Sampler::sample_masked`] applies the list before the strategy truncates.
 
 #![warn(missing_docs)]
 
 pub mod rng;
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use vipera_errors::ViperaError;
 use vipera_traits::{
@@ -497,6 +502,45 @@ impl Sampler {
                 }
             })
     }
+
+    /// Pick the next token, banning every id outside `mask`.
+    ///
+    /// The ban is applied to the logits before the strategy runs, so top-k, top-p and min-p only
+    /// ever rank allowed tokens; a token banned after truncation would defeat the point.
+    pub fn sample_masked(
+        &mut self,
+        logits: &[f32],
+        recent: &[u32],
+        mask: &TokenMask,
+    ) -> Result<u32, ViperaError> {
+        let logits = mask.apply(logits)?;
+        self.sample(&logits, recent)
+    }
+
+    /// Constrained draw for one sequence: build the mask from `state`, sample, return the next
+    /// state. Each sequence keeps its own state, so nothing here is shared between requests.
+    ///
+    /// `vocab` maps token ids to their byte strings and must have one entry per logit.
+    pub fn sample_with_grammar<V: AsRef<[u8]>>(
+        &mut self,
+        logits: &[f32],
+        recent: &[u32],
+        vocab: &[V],
+        state: &GrammarState,
+    ) -> Result<(u32, GrammarState), ViperaError> {
+        if logits.len() != vocab.len() {
+            return Err(ViperaError::invalid_argument(
+                "vocabulary length does not match the logits",
+            ));
+        }
+        let mask = TokenMask::from_grammar(vocab, state);
+        let token = self.sample_masked(logits, recent, &mask)?;
+        let bytes = <V as AsRef<[u8]>>::as_ref(&vocab[token as usize]);
+        let next = state
+            .consume(bytes)
+            .ok_or_else(|| ViperaError::internal("grammar rejected the sampled token"))?;
+        Ok((token, next))
+    }
 }
 
 /// How many of the leading candidates `target` mass needs, or `None` when the whole set falls short.
@@ -705,6 +749,657 @@ impl RepetitionPenalty {
     }
 }
 
+/// Why GBNF text could not be parsed into a grammar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrammarError {
+    offset: usize,
+    message: String,
+}
+
+impl fmt::Display for GrammarError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid GBNF at byte {}: {}", self.offset, self.message)
+    }
+}
+
+impl std::error::Error for GrammarError {}
+
+/// One node of a parsed GBNF expression.
+///
+/// The language is over raw bytes, which is what a tokenizer's vocabulary is made of; the grammar
+/// never needs to know how bytes are grouped into tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Expr {
+    /// The language containing only the empty string.
+    Epsilon,
+    /// The empty language.
+    Dead,
+    /// An exact byte string.
+    Literal(Vec<u8>),
+    /// One byte out of a set of inclusive ranges.
+    Class(CharClass),
+    /// A reference to a named rule.
+    Ref(String),
+    /// Every part, in order.
+    Seq(Vec<Expr>),
+    /// Any one branch.
+    Alt(Vec<Expr>),
+    /// `inner` repeated between `min` and `max` times; `None` means unbounded.
+    Repeat(Box<Expr>, usize, Option<usize>),
+}
+
+/// A set of allowed bytes, optionally inverted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CharClass {
+    negated: bool,
+    ranges: Vec<(u8, u8)>,
+}
+
+impl CharClass {
+    fn matches(&self, byte: u8) -> bool {
+        let inside = self
+            .ranges
+            .iter()
+            .any(|&(low, high)| byte >= low && byte <= high);
+        inside != self.negated
+    }
+}
+
+/// Collapse a sequence, dropping empty parts and making any dead part fatal.
+fn seq(parts: Vec<Expr>) -> Expr {
+    let mut flat = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            Expr::Epsilon => {}
+            Expr::Dead => return Expr::Dead,
+            Expr::Seq(more) => flat.extend(more),
+            other => flat.push(other),
+        }
+    }
+    match flat.len() {
+        0 => Expr::Epsilon,
+        1 => flat.pop().expect("length was checked"),
+        _ => Expr::Seq(flat),
+    }
+}
+
+/// Collapse an alternation, dropping dead branches and duplicates.
+fn alt(branches: Vec<Expr>) -> Expr {
+    let mut flat: Vec<Expr> = Vec::with_capacity(branches.len());
+    for branch in branches {
+        match branch {
+            Expr::Dead => {}
+            Expr::Alt(more) => {
+                for nested in more {
+                    if !flat.contains(&nested) {
+                        flat.push(nested);
+                    }
+                }
+            }
+            other => {
+                if !flat.contains(&other) {
+                    flat.push(other);
+                }
+            }
+        }
+    }
+    match flat.len() {
+        0 => Expr::Dead,
+        1 => flat.pop().expect("length was checked"),
+        _ => Expr::Alt(flat),
+    }
+}
+
+/// Build a repetition, folding the two degenerate cases into `Epsilon` / `Alt`.
+fn repeat_expr(inner: Expr, min: usize, max: Option<usize>) -> Expr {
+    if max == Some(0) || inner == Expr::Epsilon {
+        return Expr::Epsilon;
+    }
+    if min == 0 && max == Some(1) {
+        return alt(vec![Expr::Epsilon, inner]);
+    }
+    Expr::Repeat(Box::new(inner), min, max)
+}
+
+/// Can `expr` match the empty byte string? Cyclic references are treated as non-nullable: a cycle
+/// that can end has a non-cyclic branch that says so, and a cycle that cannot end must not spin.
+fn nullable(expr: &Expr, rules: &HashMap<String, Expr>, seen: &mut HashSet<String>) -> bool {
+    match expr {
+        Expr::Epsilon => true,
+        Expr::Dead | Expr::Literal(_) | Expr::Class(_) => false,
+        Expr::Ref(name) => {
+            if !seen.insert(name.clone()) {
+                return false;
+            }
+            let result = rules
+                .get(name)
+                .is_some_and(|rule| nullable(rule, rules, seen));
+            seen.remove(name);
+            result
+        }
+        Expr::Seq(parts) => parts.iter().all(|part| nullable(part, rules, seen)),
+        Expr::Alt(branches) => branches.iter().any(|branch| nullable(branch, rules, seen)),
+        Expr::Repeat(inner, min, _) => *min == 0 || nullable(inner, rules, seen),
+    }
+}
+
+/// Does `expr` accept no byte string at all? Used to drop branches that cannot continue.
+fn is_dead(expr: &Expr, rules: &HashMap<String, Expr>, seen: &mut HashSet<String>) -> bool {
+    match expr {
+        Expr::Dead => true,
+        Expr::Epsilon | Expr::Literal(_) | Expr::Class(_) => false,
+        Expr::Ref(name) => {
+            if !seen.insert(name.clone()) {
+                return false;
+            }
+            let result = rules
+                .get(name)
+                .is_some_and(|rule| is_dead(rule, rules, seen));
+            seen.remove(name);
+            result
+        }
+        Expr::Seq(parts) => parts.iter().any(|part| is_dead(part, rules, seen)),
+        Expr::Alt(branches) => branches.iter().all(|branch| is_dead(branch, rules, seen)),
+        Expr::Repeat(inner, min, _) => *min > 0 && is_dead(inner, rules, seen),
+    }
+}
+
+/// The residual expression after one byte: Brzozowski's derivative, restricted to bytes.
+const DERIVE_DEPTH_LIMIT: usize = 64;
+
+fn derive(expr: &Expr, byte: u8, rules: &HashMap<String, Expr>, depth: usize) -> Expr {
+    if depth > DERIVE_DEPTH_LIMIT {
+        return Expr::Dead;
+    }
+    match expr {
+        Expr::Epsilon | Expr::Dead => Expr::Dead,
+        Expr::Literal(bytes) => match bytes.split_first() {
+            Some((first, rest)) if *first == byte => {
+                if rest.is_empty() {
+                    Expr::Epsilon
+                } else {
+                    Expr::Literal(rest.to_vec())
+                }
+            }
+            _ => Expr::Dead,
+        },
+        Expr::Class(class) => {
+            if class.matches(byte) {
+                Expr::Epsilon
+            } else {
+                Expr::Dead
+            }
+        }
+        Expr::Ref(name) => rules
+            .get(name)
+            .map_or(Expr::Dead, |rule| derive(rule, byte, rules, depth + 1)),
+        Expr::Alt(branches) => alt(branches
+            .iter()
+            .map(|branch| derive(branch, byte, rules, depth))
+            .collect()),
+        Expr::Seq(parts) => match parts.split_first() {
+            None => Expr::Dead,
+            Some((first, rest)) => {
+                let tail = seq(rest.to_vec());
+                let mut options = Vec::with_capacity(2);
+                // Consume this byte in the first part, then keep the rest of the sequence.
+                let headed = seq(vec![derive(first, byte, rules, depth), tail.clone()]);
+                if !is_dead(&headed, rules, &mut HashSet::new()) {
+                    options.push(headed);
+                }
+                // The first part may also match empty, in which case this byte goes to the rest.
+                if nullable(first, rules, &mut HashSet::new()) {
+                    let continued = derive(&tail, byte, rules, depth);
+                    if !is_dead(&continued, rules, &mut HashSet::new()) {
+                        options.push(continued);
+                    }
+                }
+                alt(options)
+            }
+        },
+        Expr::Repeat(inner, min, max) => seq(vec![
+            derive(inner, byte, rules, depth),
+            repeat_expr(
+                inner.as_ref().clone(),
+                min.saturating_sub(1),
+                max.map(|bound| bound.saturating_sub(1)),
+            ),
+        ]),
+    }
+}
+
+/// A recursive-descent parser for the GBNF subset the sampler constrains: rules, alternation,
+/// sequences, quoted literals, byte classes, groups, and `*`, `+`, `?` repetition.
+struct Parser<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn err(&self, message: impl Into<String>) -> GrammarError {
+        GrammarError {
+            offset: self.pos,
+            message: message.into(),
+        }
+    }
+
+    fn expect(&mut self, token: &[u8], what: &str) -> Result<(), GrammarError> {
+        if self.src.get(self.pos..self.pos + token.len()) == Some(token) {
+            self.pos += token.len();
+            Ok(())
+        } else {
+            Err(self.err(format!("expected {what}")))
+        }
+    }
+
+    fn identifier(&mut self) -> Result<String, GrammarError> {
+        let start = self.pos;
+        match self.peek() {
+            Some(byte) if byte.is_ascii_alphabetic() || byte == b'_' => self.pos += 1,
+            _ => return Err(self.err("expected a rule name")),
+        }
+        while self
+            .peek()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            self.pos += 1;
+        }
+        Ok(String::from_utf8_lossy(&self.src[start..self.pos]).into_owned())
+    }
+
+    /// A new rule starts at the beginning of a line. Indented lines continue the previous rule, so
+    /// a rule reference on a continuation line is not mistaken for a definition.
+    fn at_rule_start(&self) -> bool {
+        let mut at = self.pos;
+        while self
+            .src
+            .get(at)
+            .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
+        {
+            at += 1;
+        }
+        if at != 0 && self.src.get(at - 1) != Some(&b'\n') {
+            return false;
+        }
+        let start = at;
+        if !self
+            .src
+            .get(at)
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        {
+            return false;
+        }
+        while self
+            .src
+            .get(at)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+        {
+            at += 1;
+        }
+        if at == start {
+            return false;
+        }
+        while self
+            .src
+            .get(at)
+            .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
+        {
+            at += 1;
+        }
+        self.src.get(at..at + 3) == Some(b"::=".as_slice())
+    }
+
+    fn hex_digit(&mut self) -> Option<u8> {
+        match self.bump()? {
+            byte @ b'0'..=b'9' => Some(byte - b'0'),
+            byte @ b'a'..=b'f' => Some(byte - b'a' + 10),
+            byte @ b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    fn hex_byte(&mut self) -> Result<u8, GrammarError> {
+        let high = self
+            .hex_digit()
+            .ok_or_else(|| self.err("expected a hex digit"))?;
+        let low = self
+            .hex_digit()
+            .ok_or_else(|| self.err("expected a hex digit"))?;
+        Ok((high << 4) | low)
+    }
+
+    fn escaped_byte(&mut self) -> Result<u8, GrammarError> {
+        match self.bump() {
+            Some(b'n') => Ok(b'\n'),
+            Some(b'r') => Ok(b'\r'),
+            Some(b't') => Ok(b'\t'),
+            Some(b'\\') => Ok(b'\\'),
+            Some(b'"') => Ok(b'"'),
+            Some(b']') => Ok(b']'),
+            Some(b'-') => Ok(b'-'),
+            Some(b'^') => Ok(b'^'),
+            Some(b'x') => self.hex_byte(),
+            Some(other) => Err(GrammarError {
+                offset: self.pos - 1,
+                message: format!("unknown escape \\{}", other as char),
+            }),
+            None => Err(self.err("unterminated escape")),
+        }
+    }
+
+    fn literal(&mut self) -> Result<Expr, GrammarError> {
+        self.pos += 1; // opening quote
+        let mut bytes = Vec::new();
+        loop {
+            match self.bump() {
+                Some(b'"') => {
+                    return Ok(if bytes.is_empty() {
+                        Expr::Epsilon
+                    } else {
+                        Expr::Literal(bytes)
+                    });
+                }
+                Some(b'\\') => bytes.push(self.escaped_byte()?),
+                Some(byte) => bytes.push(byte),
+                None => return Err(self.err("unterminated literal")),
+            }
+        }
+    }
+
+    fn char_class(&mut self) -> Result<Expr, GrammarError> {
+        self.pos += 1; // '['
+        let negated = if self.peek() == Some(b'^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut ranges = Vec::new();
+        while self.peek().is_some_and(|byte| byte != b']') {
+            let first = self.escaped_or_plain()?;
+            if self.peek() == Some(b'-') && self.src.get(self.pos + 1) != Some(&b']') {
+                self.pos += 1;
+                let last = self.escaped_or_plain()?;
+                if first > last {
+                    return Err(self.err("reversed character range"));
+                }
+                ranges.push((first, last));
+            } else {
+                ranges.push((first, first));
+            }
+        }
+        if self.bump() != Some(b']') {
+            return Err(self.err("unterminated character class"));
+        }
+        if ranges.is_empty() {
+            return Err(self.err("empty character class"));
+        }
+        Ok(Expr::Class(CharClass { negated, ranges }))
+    }
+
+    fn escaped_or_plain(&mut self) -> Result<u8, GrammarError> {
+        match self.bump() {
+            Some(b'\\') => self.escaped_byte(),
+            Some(byte) => Ok(byte),
+            None => Err(self.err("unterminated character class")),
+        }
+    }
+
+    fn primary(&mut self) -> Result<Expr, GrammarError> {
+        match self.peek() {
+            Some(b'"') => self.literal(),
+            Some(b'[') => self.char_class(),
+            Some(b'(') => {
+                self.pos += 1;
+                let inner = self.alternation()?;
+                self.skip_ws();
+                self.expect(b")", "')'")?;
+                Ok(inner)
+            }
+            Some(byte) if byte.is_ascii_alphabetic() || byte == b'_' => {
+                Ok(Expr::Ref(self.identifier()?))
+            }
+            _ => Err(self.err("expected a literal, class, group, or rule name")),
+        }
+    }
+
+    fn repetition(&mut self) -> Result<Expr, GrammarError> {
+        let primary = self.primary()?;
+        match self.peek() {
+            Some(b'*') => {
+                self.pos += 1;
+                Ok(repeat_expr(primary, 0, None))
+            }
+            Some(b'+') => {
+                self.pos += 1;
+                Ok(repeat_expr(primary, 1, None))
+            }
+            Some(b'?') => {
+                self.pos += 1;
+                Ok(repeat_expr(primary, 0, Some(1)))
+            }
+            _ => Ok(primary),
+        }
+    }
+
+    fn sequence(&mut self) -> Result<Expr, GrammarError> {
+        let mut parts = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                None | Some(b'|' | b')') => break,
+                _ if self.at_rule_start() => break,
+                _ => parts.push(self.repetition()?),
+            }
+        }
+        Ok(seq(parts))
+    }
+
+    fn alternation(&mut self) -> Result<Expr, GrammarError> {
+        let mut branches = vec![self.sequence()?];
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b'|') {
+                self.pos += 1;
+                branches.push(self.sequence()?);
+            } else {
+                break;
+            }
+        }
+        Ok(alt(branches))
+    }
+
+    fn grammar(mut self) -> Result<Grammar, GrammarError> {
+        let mut rules = HashMap::new();
+        loop {
+            self.skip_ws();
+            if self.peek().is_none() {
+                break;
+            }
+            let name = self.identifier()?;
+            self.skip_ws();
+            self.expect(b"::=", "'::='")?;
+            let expr = self.alternation()?;
+            rules.insert(name, expr);
+        }
+        if !rules.contains_key("root") {
+            return Err(self.err("a grammar needs a `root` rule"));
+        }
+        Ok(Grammar {
+            rules: Arc::new(rules),
+        })
+    }
+}
+
+/// A parsed GBNF grammar. The rules are shared, so a state per sequence is just a cursor plus a
+/// reference to this grammar.
+#[derive(Debug, Clone)]
+pub struct Grammar {
+    rules: Arc<HashMap<String, Expr>>,
+}
+
+impl Grammar {
+    /// Parse GBNF text. A rule named `root` is required; each rule must start a line, and indented
+    /// lines continue the rule above them.
+    pub fn parse(src: &str) -> Result<Self, GrammarError> {
+        Parser::new(src).grammar()
+    }
+
+    /// A fresh cursor for one sequence, at the grammar's `root` rule.
+    pub fn start(&self) -> GrammarState {
+        GrammarState {
+            rules: Arc::clone(&self.rules),
+            expr: Expr::Ref("root".to_owned()),
+        }
+    }
+}
+
+/// The grammar cursor of one sequence. Clone it to fork a beam; advancing one clone never touches
+/// another.
+#[derive(Debug, Clone)]
+pub struct GrammarState {
+    rules: Arc<HashMap<String, Expr>>,
+    expr: Expr,
+}
+
+impl GrammarState {
+    /// Whether the bytes consumed so far form a complete match.
+    pub fn is_complete(&self) -> bool {
+        nullable(&self.expr, &self.rules, &mut HashSet::new())
+    }
+
+    /// Whether `bytes` is a valid continuation from this state.
+    pub fn accepts(&self, bytes: &[u8]) -> bool {
+        self.consume(bytes).is_some()
+    }
+
+    /// The state after consuming `bytes`, or `None` when they break the grammar.
+    pub fn consume(&self, bytes: &[u8]) -> Option<Self> {
+        let mut expr = self.expr.clone();
+        for &byte in bytes {
+            expr = derive(&expr, byte, &self.rules, 0);
+            if is_dead(&expr, &self.rules, &mut HashSet::new()) {
+                return None;
+            }
+        }
+        Some(Self {
+            rules: Arc::clone(&self.rules),
+            expr,
+        })
+    }
+
+    /// The 256 possible next bytes, marked with whether each can start a continuation.
+    pub fn allowed_bytes(&self) -> [bool; 256] {
+        let mut allowed = [false; 256];
+        for (index, slot) in allowed.iter_mut().enumerate() {
+            // `index` is in 0..256 by construction, so the cast is exact.
+            let next = derive(&self.expr, index as u8, &self.rules, 0);
+            *slot = !is_dead(&next, &self.rules, &mut HashSet::new());
+        }
+        allowed
+    }
+}
+
+/// A per-token allow list, indexed by token id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenMask {
+    allowed: Vec<bool>,
+}
+
+impl TokenMask {
+    /// Allow every id of a vocabulary with `len` entries.
+    pub fn allow_all(len: usize) -> Self {
+        Self {
+            allowed: vec![true; len],
+        }
+    }
+
+    /// Build a mask from an explicit allow list.
+    pub fn from_allowed(allowed: Vec<bool>) -> Self {
+        Self { allowed }
+    }
+
+    /// Keep only the tokens that `state` can consume as a continuation.
+    pub fn from_grammar<V: AsRef<[u8]>>(vocab: &[V], state: &GrammarState) -> Self {
+        Self {
+            allowed: vocab
+                .iter()
+                .map(|token| state.accepts(<V as AsRef<[u8]>>::as_ref(token)))
+                .collect(),
+        }
+    }
+
+    /// How many token ids the mask covers.
+    pub fn len(&self) -> usize {
+        self.allowed.len()
+    }
+
+    /// Whether the mask covers no token ids at all.
+    pub fn is_empty(&self) -> bool {
+        self.allowed.is_empty()
+    }
+
+    /// Whether `id` may be sampled.
+    pub fn is_allowed(&self, id: u32) -> bool {
+        self.allowed.get(id as usize).copied().unwrap_or(false)
+    }
+
+    /// The logits with every banned id set to negative infinity. Non-finite logits are skipped by
+    /// every strategy, so the ban happens before any truncation.
+    pub fn apply(&self, logits: &[f32]) -> Result<Vec<f32>, ViperaError> {
+        if logits.len() != self.allowed.len() {
+            return Err(ViperaError::invalid_argument(
+                "token mask length does not match the logits",
+            ));
+        }
+        Ok(logits
+            .iter()
+            .zip(&self.allowed)
+            .map(|(&logit, &allowed)| if allowed { logit } else { f32::NEG_INFINITY })
+            .collect())
+    }
+}
+
+/// Shared test fixture: both `tests` and `grammar_tests` build samplers with the same knobs.
+#[cfg(test)]
+fn sampler(temperature: f32, top_k: usize, top_p: f32, min_p: f32, penalty: f32) -> Sampler {
+    Sampler::new(SamplerConfig {
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        repetition_penalty: penalty,
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+        logit_bias: [None; MAX_LOGIT_BIAS],
+        seed: 1234,
+    })
+    .expect("config is valid")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -832,21 +1527,6 @@ mod tests {
                 "{name} disagreed with the sampler the engine uses"
             );
         }
-    }
-
-    fn sampler(temperature: f32, top_k: usize, top_p: f32, min_p: f32, penalty: f32) -> Sampler {
-        Sampler::new(SamplerConfig {
-            temperature,
-            top_k,
-            top_p,
-            min_p,
-            repetition_penalty: penalty,
-            presence_penalty: 0.0,
-            frequency_penalty: 0.0,
-            logit_bias: [None; MAX_LOGIT_BIAS],
-            seed: 1234,
-        })
-        .expect("config is valid")
     }
 
     #[test]
@@ -1116,5 +1796,211 @@ mod tests {
             assert!(Sampler::new(config).is_err(), "accepted {config:?}");
         }
         assert!(Sampler::new(SamplerConfig::default()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod grammar_tests {
+    use super::*;
+
+    fn grammar(src: &str) -> Grammar {
+        Grammar::parse(src).expect("the test grammar is valid")
+    }
+
+    fn vocab(tokens: &[&str]) -> Vec<Vec<u8>> {
+        tokens
+            .iter()
+            .map(|token| token.as_bytes().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn gbnf_parses_rules_alternations_and_sequences() {
+        let state = grammar("root ::= \"yes\" | \"no\"\n").start();
+        assert!(state.accepts(b"yes"));
+        assert!(state.accepts(b"no"));
+        assert!(!state.accepts(b"maybe"));
+        assert!(state.consume(b"yes").expect("a valid token").is_complete());
+    }
+
+    #[test]
+    fn gbnf_char_class_handles_ranges_and_negation() {
+        let state = grammar("root ::= [a-c]+\n").start();
+        assert!(!state.is_complete());
+        assert!(state.accepts(b"abc"));
+        assert!(!state.accepts(b"abd"));
+
+        let inverted = grammar("root ::= [^0-9]\n").start();
+        assert!(inverted.accepts(b"x"));
+        assert!(!inverted.accepts(b"5"));
+        assert!(!inverted.accepts(b"xy"));
+    }
+
+    #[test]
+    fn gbnf_repetition_enforces_bounds() {
+        let any = grammar("root ::= \"a\"*\n").start();
+        assert!(any.is_complete());
+        assert!(any.accepts(b"aaa"));
+
+        let some = grammar("root ::= \"a\"+\n").start();
+        assert!(!some.is_complete());
+        assert!(some.accepts(b"a"));
+
+        let optional = grammar("root ::= \"a\"? \"b\"\n").start();
+        assert!(optional.accepts(b"b"));
+        assert!(optional.accepts(b"ab"));
+        assert!(!optional.accepts(b"bb"));
+    }
+
+    #[test]
+    fn gbnf_recursive_rules_consume_without_looping() {
+        let state = grammar("root ::= \"a\" root | \"b\"\n").start();
+        assert!(state.accepts(b"aaab"));
+        assert!(!state.accepts(b"aaac"));
+        assert!(state.consume(b"aaab").expect("a valid token").is_complete());
+    }
+
+    #[test]
+    fn nullable_left_recursion_terminates() {
+        // A cycle with a finite branch still derives; a cycle without one must not spin forever.
+        let state = grammar("root ::= root | \"x\"\n").start();
+        assert!(state.accepts(b"x"));
+        assert!(!state.accepts(b"y"));
+    }
+
+    #[test]
+    fn grammar_state_is_independent_per_sequence() {
+        let grammar = grammar("root ::= \"a\" \"b\" | \"c\"\n");
+        let first = grammar.start().consume(b"a").expect("a valid prefix");
+        let second = grammar.start();
+        assert!(first.accepts(b"b"));
+        assert!(!first.accepts(b"c"));
+        assert!(second.accepts(b"c"));
+        assert!(second.consume(b"c").expect("a valid token").is_complete());
+    }
+
+    #[test]
+    fn allowed_bytes_tracks_the_next_grammar_position() {
+        let state = grammar("root ::= \"ab\"\n").start();
+        let allowed = state.allowed_bytes();
+        assert!(allowed[b'a' as usize]);
+        assert!(!allowed[b'b' as usize]);
+
+        let after_a = state.consume(b"a").expect("a valid prefix");
+        let allowed = after_a.allowed_bytes();
+        assert!(allowed[b'b' as usize]);
+        assert!(!allowed[b'a' as usize]);
+    }
+
+    #[test]
+    fn token_mask_keeps_only_tokens_the_grammar_allows() {
+        let state = grammar("root ::= \"yes\" | \"no\"\n").start();
+        let words = vocab(&["yes", "no", "maybe", "y", "es"]);
+        let mask = TokenMask::from_grammar(&words, &state);
+        assert!(mask.is_allowed(0));
+        assert!(mask.is_allowed(1));
+        assert!(!mask.is_allowed(2));
+        assert!(mask.is_allowed(3));
+        assert!(!mask.is_allowed(4));
+
+        let after_y = state.consume(b"y").expect("a valid prefix");
+        let mask = TokenMask::from_grammar(&words, &after_y);
+        assert!(mask.is_allowed(4));
+        assert!(!mask.is_allowed(0));
+        assert!(!mask.is_allowed(1));
+        assert!(!mask.is_allowed(3));
+    }
+
+    #[test]
+    fn a_token_mask_is_applied_before_top_k_truncation() {
+        // With top_k = 1 the unmasked draw is id 0. Banning it must let id 1 through, which is only
+        // possible if the mask is applied before the head is cut.
+        let mut sampler = sampler(1.0, 1, 1.0, 0.0, 1.0);
+        let mask = TokenMask::from_allowed(vec![false, true, true]);
+        for _ in 0..50 {
+            assert_eq!(
+                sampler
+                    .sample_masked(&[10.0, 9.0, 0.0], &[], &mask)
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_mask_changes_a_greedy_draw() {
+        let mut sampler = sampler(0.0, 0, 1.0, 0.0, 1.0);
+        let mask = TokenMask::from_allowed(vec![false, true, true]);
+        assert_eq!(
+            sampler
+                .sample_masked(&[10.0, 9.0, 0.0], &[], &mask)
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_token_mask_of_the_wrong_length_is_rejected() {
+        let mut sampler = sampler(0.0, 0, 1.0, 0.0, 1.0);
+        let mask = TokenMask::from_allowed(vec![true]);
+        assert!(mask.apply(&[1.0]).is_ok());
+        assert!(sampler.sample_masked(&[1.0, 2.0], &[], &mask).is_err());
+    }
+
+    #[test]
+    fn constrained_sampling_advances_the_sequence_state() {
+        let grammar = grammar("root ::= \"yes\" | \"no\"\n");
+        let words = vocab(&["yes", "no", "maybe"]);
+        let mut sampler = sampler(0.0, 0, 1.0, 0.0, 1.0);
+        let state = grammar.start();
+        // "maybe" has the highest logit but no grammar continuation, so "yes" must win.
+        let (token, next) = sampler
+            .sample_with_grammar(&[5.0, 4.0, 100.0], &[], &words, &state)
+            .expect("a constrained draw");
+        assert_eq!(token, 0);
+        assert!(next.is_complete());
+        assert!(grammar.start().accepts(b"no"));
+    }
+
+    #[test]
+    fn vocab_length_must_match_the_logits() {
+        let mut sampler = sampler(0.0, 0, 1.0, 0.0, 1.0);
+        let words = vocab(&["yes", "no"]);
+        let state = grammar("root ::= \"yes\"\n").start();
+        assert!(
+            sampler
+                .sample_with_grammar(&[1.0], &[], &words, &state)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn malformed_grammars_are_rejected() {
+        for source in [
+            "root \"a\"",
+            "root ::= \"unterminated",
+            "root ::= [a-",
+            "root ::= [z-a]",
+            "root ::= \"a\" \\q",
+            "other ::= \"a\"",
+            "root ::= ( \"a\" ",
+        ] {
+            assert!(Grammar::parse(source).is_err(), "accepted {source:?}");
+        }
+    }
+
+    #[test]
+    fn rule_references_are_not_mistaken_for_new_rules() {
+        let state = grammar("root ::= word \"!\"\nword ::= \"hi\" | \"yo\"\n").start();
+        assert!(state.accepts(b"hi!"));
+        assert!(state.accepts(b"yo!"));
+        assert!(!state.consume(b"hi").expect("a valid prefix").is_complete());
+    }
+
+    #[test]
+    fn escapes_and_hex_bytes_are_decoded() {
+        let state = grammar("root ::= \"\\n\" [\\x30-\\x39]\n").start();
+        assert!(state.accepts(b"\n5"));
+        assert!(!state.accepts(b"\nA"));
     }
 }
