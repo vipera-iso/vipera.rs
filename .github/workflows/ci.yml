@@ -71,6 +71,20 @@ jobs:
       - name: ${{ matrix.stage }}
         run: ./scripts/gate.sh ${{ matrix.stage }}
 
+      # Label the perf result with the exact commit and both hosts (runner and baseline), so a
+      # skip or a measurement can be tied to a revision and a machine without a second host.
+      # `always()` keeps the label in the log even when the drift check fails the stage.
+      - name: Perf gate label
+        if: always() && matrix.stage == 'measure'
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          host="$( { lscpu 2>/dev/null || true; } | sed -n 's/^Model name: *//p' | head -1)"
+          baseline_host="$(sed -n 's/^# host: //p' scripts/q3k-band-baseline.txt | head -1)"
+          label="Q3_K band drift: commit=$COMMIT_SHA runner_host=$host baseline_host=$baseline_host"
+          echo "$label"
+          echo "$label" >> "$GITHUB_STEP_SUMMARY"
+
   skills:
     # A perf change must name the skills it loaded, per phase (`vipera-perf-loop` §2). A line in a
     # chat transcript is not evidence anyone can check later; the PR body is, and GitHub hands it to
