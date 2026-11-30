@@ -42,6 +42,38 @@ pub(crate) const FUNCTIONS: [&str; 4] = [
     "q4k_matvec_q8_batch",
 ];
 
+/// Bounds of the three Q8 activation arrays a matvec kernel reads.
+///
+/// `entries` is 1 for the single-activation kernel and the batch count for the batched one. The
+/// kernels index `entries * cols` quants and one scale and one sum per 32 values; check the lengths
+/// here so a short buffer is reported instead of read past its end.
+fn validate_q8_activation_lengths(
+    qs_len: usize,
+    d_len: usize,
+    s_len: usize,
+    cols: usize,
+    entries: usize,
+) -> Result<(), ViperaError> {
+    let quants = entries * cols;
+    let groups = quants / 32;
+    if qs_len < quants {
+        return Err(ViperaError::invalid_argument(format!(
+            "the activation buffer holds {qs_len} quants, {entries}x{cols} needs {quants}"
+        )));
+    }
+    if d_len < groups {
+        return Err(ViperaError::invalid_argument(format!(
+            "the activation scales hold {d_len} values, {entries}x{cols} needs {groups}"
+        )));
+    }
+    if s_len < groups {
+        return Err(ViperaError::invalid_argument(format!(
+            "the activation sums hold {s_len} values, {entries}x{cols} needs {groups}"
+        )));
+    }
+    Ok(())
+}
+
 /// Compile the kernel for `context`'s device.
 ///
 /// PTX for an older architecture runs on a newer one through the driver's JIT, so the exact
@@ -281,6 +313,7 @@ pub fn matvec_q8_batch_view(
             "the weight view is smaller than the matrix",
         ));
     }
+    validate_q8_activation_lengths(x.qs.len(), x.d.len(), x.s.len(), cols, batch)?;
     let config = LaunchConfig {
         grid_dim: (rows.div_ceil(ROWS_PER_BLOCK) as u32, 1, 1),
         block_dim: (THREADS as u32, 1, 1),
@@ -298,8 +331,8 @@ pub fn matvec_q8_batch_view(
     launch.arg(&rows_arg);
     launch.arg(&blocks_arg);
     launch.arg(&batch_arg);
-    // SAFETY: the activations hold `batch*cols` quants and `batch*cols/32` groups (the caller
-    // quantized a `batch x cols` buffer), `weights` was checked, and `out` holds `batch*rows`.
+    // SAFETY: the activations were checked to hold `batch*cols` quants and `batch*cols/32` groups,
+    // `weights` was checked, and `out` holds `batch*rows`.
     unsafe { launch.launch(config) }
         .map_err(|error| ViperaError::internal(format!("Q4_K batch launch failed: {error}")))?;
     Ok(())
@@ -331,6 +364,7 @@ pub fn matvec_q8_view(
             rows * blocks_per_row * BLOCK_BYTES
         )));
     }
+    validate_q8_activation_lengths(x.qs.len(), x.d.len(), x.s.len(), cols, 1)?;
     let config = LaunchConfig {
         grid_dim: (rows.div_ceil(ROWS_PER_BLOCK) as u32, 1, 1),
         block_dim: (THREADS as u32, 1, 1),
@@ -346,9 +380,43 @@ pub fn matvec_q8_view(
     launch.arg(&mut out.slice);
     launch.arg(&rows_arg);
     launch.arg(&blocks_arg);
-    // SAFETY: the activations hold at least `cols` quants and `cols/32` groups (checked by the
-    // caller's `quantize_into`), `weights` was checked above, and `out` is exactly `rows`.
+    // SAFETY: the activations were checked to hold at least `cols` quants and `cols/32` groups,
+    // `weights` was checked above, and `out` is exactly `rows`.
     unsafe { launch.launch(config) }
         .map_err(|error| ViperaError::internal(format!("Q4_K int8 launch failed: {error}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_single_activation_needs_quants_scales_and_sums_for_every_column() {
+        // 256 columns = 8 Q4_K blocks = 8 groups of 32 activations.
+        let short_qs = validate_q8_activation_lengths(255, 8, 8, 256, 1).unwrap_err();
+        assert!(matches!(short_qs, ViperaError::InvalidArgument { .. }));
+        assert!(short_qs.to_string().contains("255 quants"));
+        let short_d = validate_q8_activation_lengths(256, 7, 8, 256, 1).unwrap_err();
+        assert!(matches!(short_d, ViperaError::InvalidArgument { .. }));
+        assert!(short_d.to_string().contains("scales hold 7"));
+        let short_s = validate_q8_activation_lengths(256, 8, 7, 256, 1).unwrap_err();
+        assert!(matches!(short_s, ViperaError::InvalidArgument { .. }));
+        assert!(short_s.to_string().contains("sums hold 7"));
+        assert!(validate_q8_activation_lengths(256, 8, 8, 256, 1).is_ok());
+        assert!(validate_q8_activation_lengths(512, 16, 16, 256, 1).is_ok());
+    }
+
+    #[test]
+    fn a_batch_needs_activation_buffers_for_every_entry() {
+        // batch=3, cols=256 -> 768 quants and 24 groups.
+        let short_qs = validate_q8_activation_lengths(512, 24, 24, 256, 3).unwrap_err();
+        assert!(matches!(short_qs, ViperaError::InvalidArgument { .. }));
+        assert!(short_qs.to_string().contains("3x256 needs 768"));
+        let short_d = validate_q8_activation_lengths(768, 23, 24, 256, 3).unwrap_err();
+        assert!(short_d.to_string().contains("scales hold 23"));
+        let short_s = validate_q8_activation_lengths(768, 24, 23, 256, 3).unwrap_err();
+        assert!(short_s.to_string().contains("sums hold 23"));
+        assert!(validate_q8_activation_lengths(768, 24, 24, 256, 3).is_ok());
+    }
 }

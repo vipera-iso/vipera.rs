@@ -49,6 +49,41 @@ impl Q8 {
     }
 }
 
+/// Bounds of the arrays the quantization kernel reads and writes.
+///
+/// One block per group reads 32 input floats and writes 32 quants, one scale and one sum. Check all
+/// four lengths before the launch so a short buffer is reported instead of written past its end.
+fn validate_quantize_lengths(
+    x_len: usize,
+    qs_len: usize,
+    d_len: usize,
+    s_len: usize,
+    groups: usize,
+) -> Result<(), vipera_errors::ViperaError> {
+    let values = groups * 32;
+    if x_len < values {
+        return Err(vipera_errors::ViperaError::invalid_argument(format!(
+            "the input holds {x_len} floats, {groups} groups need {values}"
+        )));
+    }
+    if qs_len < values {
+        return Err(vipera_errors::ViperaError::invalid_argument(format!(
+            "the quant buffer holds {qs_len} values, {groups} groups need {values}"
+        )));
+    }
+    if d_len < groups {
+        return Err(vipera_errors::ViperaError::invalid_argument(format!(
+            "the scale buffer holds {d_len} values, {groups} groups need one each"
+        )));
+    }
+    if s_len < groups {
+        return Err(vipera_errors::ViperaError::invalid_argument(format!(
+            "the sum buffer holds {s_len} values, {groups} groups need one each"
+        )));
+    }
+    Ok(())
+}
+
 /// The same three arrays, quantized on the device so an activation never leaves the card.
 pub struct Q8Device {
     /// Quantized values, `32` per group.
@@ -93,6 +128,7 @@ impl Q8Device {
         x: &crate::device::DeviceBuffer<f32>,
         groups: usize,
     ) -> Result<(), vipera_errors::ViperaError> {
+        validate_quantize_lengths(x.len(), self.qs.len(), self.d.len(), self.s.len(), groups)?;
         device.launch_quantize(x, &mut self.qs, &mut self.d, &mut self.s, groups)
     }
 }
@@ -115,5 +151,24 @@ mod tests {
         let sum: i32 = q8.qs[32..].iter().map(|q| i32::from(*q)).sum();
         assert_eq!(q8.s[1], sum as f32);
         assert!((q8.d[1] - 16.0 / 127.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn quantization_needs_input_quants_scales_and_sums_for_every_group() {
+        // Two groups: 64 input floats, 64 quants, one scale and one sum each.
+        let short_x = validate_quantize_lengths(63, 64, 2, 2, 2).unwrap_err();
+        assert!(matches!(
+            short_x,
+            vipera_errors::ViperaError::InvalidArgument { .. }
+        ));
+        assert!(short_x.to_string().contains("63 floats"));
+        let short_qs = validate_quantize_lengths(64, 63, 2, 2, 2).unwrap_err();
+        assert!(short_qs.to_string().contains("quant buffer holds 63"));
+        let short_d = validate_quantize_lengths(64, 64, 1, 2, 2).unwrap_err();
+        assert!(short_d.to_string().contains("scale buffer holds 1"));
+        let short_s = validate_quantize_lengths(64, 64, 2, 1, 2).unwrap_err();
+        assert!(short_s.to_string().contains("sum buffer holds 1"));
+        assert!(validate_quantize_lengths(64, 64, 2, 2, 2).is_ok());
+        assert!(validate_quantize_lengths(128, 128, 4, 4, 2).is_ok());
     }
 }
