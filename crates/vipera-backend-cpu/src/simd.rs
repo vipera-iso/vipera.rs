@@ -6615,6 +6615,10 @@ mod tests {
         (actual - expected).abs() <= 2e-4 * (1.0 + expected.abs())
     }
 
+    /// Row offsets shared by the wide parity tests: the first window, and two offsets inside it so
+    /// a row's result is checked against a reference from a different starting row.
+    const PARITY_FIRST_ROWS: [usize; 3] = [0, 3, 5];
+
     /// The tiled Q4_K kernel must agree with the row kernel, including rows on both sides of a
     /// 32-row window boundary. Both sums finish in a different order, so the documented tolerance
     /// applies (`1e-3 + 1e-4·|ref|`) rather than bit equality.
@@ -7094,6 +7098,10 @@ mod tests {
         assert_eq!(shared, local, "the shared tile changed a result");
     }
 
+    /// The tiled Q4_K kernel must agree with the batch row kernel at every batch width the engine
+    /// uses, from any row offset, including a window that starts inside the first 32 rows. A
+    /// zero-row range must leave `out` untouched. Both kernels sum in a different order, so the
+    /// shared `1e-3 + 1e-4·|ref|` tolerance applies rather than bit equality.
     #[test]
     fn q4k_tiled_range_matches_batch_vnni() {
         if !vnni_available() || !vnni512_available() {
@@ -7105,38 +7113,77 @@ mod tests {
         let blocks = cols / 256;
         let data: Vec<u8> = (0..rows).flat_map(|_| q4k_row(&mut rng, blocks)).collect();
         let stride = blocks * 144;
-        let source: Vec<Vec<f32>> = (0..16)
+        // Build the widest activation set once; every batch width borrows a prefix of it.
+        let source: Vec<Vec<f32>> = (0..128)
             .map(|_| (0..cols).map(|_| rng.unit()).collect())
             .collect();
         let xs_vec: Vec<QuantizedX> = source.iter().map(|x| QuantizedX::new(x)).collect();
         let sums_vec: Vec<Vec<f32>> = source.iter().map(|x| crate::quant::x_sums(x)).collect();
-        let xs: [&QuantizedX; 16] = std::array::from_fn(|e| &xs_vec[e]);
-        let sums: [&[f32]; 16] = std::array::from_fn(|e| sums_vec[e].as_slice());
-        let mut got = vec![0.0_f32; 16 * rows];
-        // SAFETY: whole blocks, VNNI-512 checked above.
-        unsafe { q4k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &sums, &mut got, None) };
-        let mut totals = [0.0_f32; 16];
-        for row in 0..rows {
-            let row_bytes = &data[row * stride..(row + 1) * stride];
-            // SAFETY: whole blocks, VNNI checked above.
-            unsafe { q4k_dot_batch_vnni(row_bytes, &xs, &sums, &mut totals) };
-            for entry in 0..16 {
-                let want = totals[entry];
-                let g = got[entry * rows + row];
-                assert!(
-                    (g - want).abs() <= 1e-3 + 1e-4 * want.abs(),
-                    "entry {entry} row {row}: got {g}, want {want}"
-                );
-            }
+
+        macro_rules! check {
+            ($b:literal) => {{
+                let xs: [&QuantizedX; $b] = std::array::from_fn(|e| &xs_vec[e]);
+                let sums: [&[f32]; $b] = std::array::from_fn(|e| sums_vec[e].as_slice());
+                for first_row in PARITY_FIRST_ROWS {
+                    let count = rows - first_row;
+                    let mut got = vec![0.0_f32; $b * count];
+                    assert!(try_q4k_matvec_tiled_range(
+                        &data, stride, first_row, count, &xs, &sums, &mut got, None,
+                    ));
+                    let mut totals = [0.0_f32; $b];
+                    for local in 0..count {
+                        let row = first_row + local;
+                        let row_bytes = &data[row * stride..(row + 1) * stride];
+                        // SAFETY: whole blocks, VNNI checked above.
+                        unsafe { q4k_dot_batch_vnni(row_bytes, &xs, &sums, &mut totals) };
+                        for entry in 0..$b {
+                            let want = totals[entry];
+                            let g = got[entry * count + local];
+                            let tol = 1e-3 + 1e-4 * want.abs();
+                            assert!(
+                                (g - want).abs() <= tol,
+                                "B={} first_row={first_row} row={row} entry={entry}: {g} vs {want}",
+                                $b
+                            );
+                        }
+                    }
+                    // A zero-row range walks no window: it writes nothing even with room in `out`.
+                    let mut sentinel = vec![REFUSAL_SENTINEL; $b * 2 + 1];
+                    // SAFETY: whole blocks, matching activation, VNNI-512 checked above.
+                    unsafe {
+                        q4k_matvec_tiled_range::<$b>(
+                            &data,
+                            stride,
+                            first_row,
+                            0,
+                            &xs,
+                            &sums,
+                            &mut sentinel,
+                            None,
+                        );
+                    }
+                    assert!(
+                        sentinel.iter().all(|v| *v == REFUSAL_SENTINEL),
+                        "B={} first_row={first_row}: count=0 wrote to out",
+                        $b
+                    );
+                }
+            }};
         }
+        check!(4);
+        check!(16);
+        check!(32);
+        check!(64);
+        check!(128);
     }
 
-    /// W1a parity: the per-256-scale activation (`VIPERA_TILED_A`) vs the batch row kernel on
-    /// the per-32 activation. The two disagree by the W1a activation-quant noise (measured: max
-    /// diff 2.63 on this shape — the W1a codes the band reads are the same integers, only their
-    /// scale and granularity changed), so the tolerance is `2.0 + 0.2·|want|` — 2-3x the noise
-    /// floor, still an order of magnitude below the diffs a structural bug in the W1a path
-    /// produces.
+    /// W1a parity: the tiled band's per-256-scale activation (`VIPERA_TILED_A`) against the real
+    /// batch row kernel. The reference is fed the exact codes, scales and sub-block sums the band
+    /// reads — the per-256 scale repeated over the block's eight 32-value groups, and the same
+    /// paired 16-value sums — so the two kernels differ only in summation order, not in activation
+    /// quantization. That is why the tolerance is the same `1e-3 + 1e-4·|ref|` as the per-32 parity
+    /// test instead of the old `2.0 + 0.2·|want|` that hid W1a's quant noise. Every batch width and
+    /// row offset is covered, and a zero-row call must leave `out` untouched.
     #[test]
     fn q4k_tiled_range_a_matches_batch_within_tolerance() {
         if !vnni_available() || !vnni512_available() {
@@ -7148,32 +7195,79 @@ mod tests {
         let blocks = cols / 256;
         let data: Vec<u8> = (0..rows).flat_map(|_| q4k_row(&mut rng, blocks)).collect();
         let stride = blocks * 144;
-        let source: Vec<Vec<f32>> = (0..16)
+        let source: Vec<Vec<f32>> = (0..128)
             .map(|_| (0..cols).map(|_| rng.unit()).collect())
             .collect();
         let owned: Vec<TiledActivation> = source.iter().map(|x| TiledActivation::new(x)).collect();
-        let act_a: [&TiledActivation; 16] = std::array::from_fn(|e| &owned[e]);
-        let mut got = vec![0.0_f32; 16 * rows];
-        // SAFETY: whole blocks, VNNI-512 checked above.
-        unsafe { q4k_matvec_tiled_range_a::<16>(&data, stride, 0, rows, &act_a, &mut got) };
-        let xs_vec: Vec<QuantizedX> = source.iter().map(|x| QuantizedX::new(x)).collect();
-        let sums_vec: Vec<Vec<f32>> = source.iter().map(|x| crate::quant::x_sums(x)).collect();
-        let xs: [&QuantizedX; 16] = std::array::from_fn(|e| &xs_vec[e]);
-        let sums: [&[f32]; 16] = std::array::from_fn(|e| sums_vec[e].as_slice());
-        let mut totals = [0.0_f32; 16];
-        for row in 0..rows {
-            let row_bytes = &data[row * stride..(row + 1) * stride];
-            // SAFETY: whole blocks, VNNI checked above.
-            unsafe { q4k_dot_batch_vnni(row_bytes, &xs, &sums, &mut totals) };
-            for entry in 0..16 {
-                let want = totals[entry];
-                let g = got[entry * rows + row];
-                assert!(
-                    (g - want).abs() <= 2.0 + 0.2 * want.abs(),
-                    "entry {entry} row {row}: got {g}, want {want}"
-                );
-            }
+
+        macro_rules! check {
+            ($b:literal) => {{
+                let act_a: [&TiledActivation; $b] = std::array::from_fn(|e| &owned[e]);
+                // A per-32 `QuantizedX` holding the W1a codes: the row kernel then reads the same
+                // integers and the same per-sub scale as the band, so it is a real reference kernel
+                // rather than a second run of the kernel under test.
+                let xs_vec: Vec<QuantizedX> = (0..$b)
+                    .map(|e| QuantizedX {
+                        q: owned[e].q().to_vec(),
+                        d: (0..blocks * 8).map(|g| owned[e].scale()[g / 8]).collect(),
+                    })
+                    .collect();
+                let sums_vec: Vec<Vec<f32>> = (0..$b)
+                    .map(|e| {
+                        let bsums = owned[e].bsums();
+                        (0..blocks * 8)
+                            .map(|g| bsums[g / 8 * 16 + (g % 8) * 2] + bsums[g / 8 * 16 + (g % 8) * 2 + 1])
+                            .collect()
+                    })
+                    .collect();
+                let xs: [&QuantizedX; $b] = std::array::from_fn(|e| &xs_vec[e]);
+                let sums: [&[f32]; $b] = std::array::from_fn(|e| sums_vec[e].as_slice());
+                for first_row in PARITY_FIRST_ROWS {
+                    let count = rows - first_row;
+                    let mut got = vec![0.0_f32; $b * count];
+                    // SAFETY: whole blocks, matching activation lengths, VNNI-512 checked above.
+                    unsafe {
+                        q4k_matvec_tiled_range_a::<$b>(
+                            &data, stride, first_row, count, &act_a, &mut got,
+                        );
+                    }
+                    let mut totals = [0.0_f32; $b];
+                    for local in 0..count {
+                        let row = first_row + local;
+                        let row_bytes = &data[row * stride..(row + 1) * stride];
+                        // SAFETY: whole blocks, VNNI checked above.
+                        unsafe { q4k_dot_batch_vnni(row_bytes, &xs, &sums, &mut totals) };
+                        for entry in 0..$b {
+                            let want = totals[entry];
+                            let g = got[entry * count + local];
+                            let tol = 1e-3 + 1e-4 * want.abs();
+                            assert!(
+                                (g - want).abs() <= tol,
+                                "W-1a B={} first_row={first_row} row={row} entry={entry}: {g} vs {want}",
+                                $b
+                            );
+                        }
+                    }
+                    let mut sentinel = vec![REFUSAL_SENTINEL; $b * 2 + 1];
+                    // SAFETY: as above; a zero-row range walks no window and writes no output.
+                    unsafe {
+                        q4k_matvec_tiled_range_a::<$b>(
+                            &data, stride, first_row, 0, &act_a, &mut sentinel,
+                        );
+                    }
+                    assert!(
+                        sentinel.iter().all(|v| *v == REFUSAL_SENTINEL),
+                        "W-1a B={} first_row={first_row}: count=0 wrote to out",
+                        $b
+                    );
+                }
+            }};
         }
+        check!(4);
+        check!(16);
+        check!(32);
+        check!(64);
+        check!(128);
     }
 
     /// Measurement only: how far the tiled kernel sits from the row kernel, so a change to the
@@ -7473,6 +7567,9 @@ mod tests {
         assert_eq!(shared, local, "the shared tile changed a Q6_K result");
     }
 
+    /// The tiled Q6_K kernel must agree with the batch row kernel at every wide batch width and row
+    /// offset; a zero-row range must leave `out` untouched. Both sum in a different order, so the
+    /// shared `1e-3 + 1e-4·|ref|` tolerance applies.
     #[test]
     fn q6k_tiled_range_matches_batch_q8() {
         if !vnni_available() || !vnni512_available() {
@@ -7484,28 +7581,63 @@ mod tests {
         let blocks = cols / 256;
         let data: Vec<u8> = (0..rows).flat_map(|_| q6k_row(&mut rng, blocks)).collect();
         let stride = blocks * 210;
-        let source: Vec<Vec<f32>> = (0..16)
+        let source: Vec<Vec<f32>> = (0..128)
             .map(|_| (0..cols).map(|_| rng.unit()).collect())
             .collect();
         let xs_vec: Vec<QuantizedX> = source.iter().map(|x| QuantizedX::new(x)).collect();
-        let xs: [&QuantizedX; 16] = std::array::from_fn(|e| &xs_vec[e]);
-        let mut got = vec![0.0_f32; 16 * rows];
-        // SAFETY: whole blocks, VNNI-512 checked above.
-        unsafe { q6k_matvec_tiled_range::<16>(&data, stride, 0, rows, &xs, &mut got, None) };
-        let mut totals = [0.0_f32; 16];
-        for row in 0..rows {
-            let row_bytes = &data[row * stride..(row + 1) * stride];
-            // SAFETY: whole blocks, VNNI checked above.
-            unsafe { q6k_dot_batch_q8(row_bytes, &xs, &mut totals) };
-            for entry in 0..16 {
-                let want = totals[entry];
-                let g = got[entry * rows + row];
-                assert!(
-                    (g - want).abs() <= 1e-3 + 1e-4 * want.abs(),
-                    "entry {entry} row {row}: got {g}, want {want}"
-                );
-            }
+
+        macro_rules! check {
+            ($b:literal) => {{
+                let xs: [&QuantizedX; $b] = std::array::from_fn(|e| &xs_vec[e]);
+                for first_row in PARITY_FIRST_ROWS {
+                    let count = rows - first_row;
+                    let mut got = vec![0.0_f32; $b * count];
+                    assert!(try_q6k_matvec_tiled_range(
+                        &data, stride, first_row, count, &xs, &mut got, None,
+                    ));
+                    let mut totals = [0.0_f32; $b];
+                    for local in 0..count {
+                        let row = first_row + local;
+                        let row_bytes = &data[row * stride..(row + 1) * stride];
+                        // SAFETY: whole blocks, VNNI checked above.
+                        unsafe { q6k_dot_batch_q8(row_bytes, &xs, &mut totals) };
+                        for entry in 0..$b {
+                            let want = totals[entry];
+                            let g = got[entry * count + local];
+                            let tol = 1e-3 + 1e-4 * want.abs();
+                            assert!(
+                                (g - want).abs() <= tol,
+                                "B={} first_row={first_row} row={row} entry={entry}: {g} vs {want}",
+                                $b
+                            );
+                        }
+                    }
+                    let mut sentinel = vec![REFUSAL_SENTINEL; $b * 2 + 1];
+                    // SAFETY: whole blocks, matching activation, VNNI-512 checked above.
+                    unsafe {
+                        q6k_matvec_tiled_range::<$b>(
+                            &data,
+                            stride,
+                            first_row,
+                            0,
+                            &xs,
+                            &mut sentinel,
+                            None,
+                        );
+                    }
+                    assert!(
+                        sentinel.iter().all(|v| *v == REFUSAL_SENTINEL),
+                        "B={} first_row={first_row}: count=0 wrote to out",
+                        $b
+                    );
+                }
+            }};
         }
+        check!(4);
+        check!(16);
+        check!(32);
+        check!(64);
+        check!(128);
     }
 
     /// Measurement, not a check: what a 148-byte repacked Q4_K block buys over GGUF's 144.
@@ -8253,8 +8385,9 @@ mod tests {
         println!("(checksums {with:.3} {without:.3})");
     }
 
-    /// The tiled Q3_K path must reproduce the row kernel for every batch width and every row,
-    /// including widths that are not a multiple of sixteen and row counts that leave a tail.
+    /// The tiled Q3_K path must reproduce the row kernel for every batch width, row offset and row
+    /// count, including widths that are not a multiple of sixteen and counts that leave a tail. A
+    /// zero-row range must leave `out` untouched.
     #[test]
     fn q3k_tiled_range_matches_the_row_kernel() {
         if !vnni512_available() {
@@ -8265,7 +8398,7 @@ mod tests {
         let cols = 1536;
         let blocks = cols / 256;
         let stride = blocks * 110;
-        let rows = 11;
+        let rows = 14; // every first_row + count combination below stays inside the weight buffer
         let data: Vec<u8> = (0..rows).flat_map(|_| q3k_row(&mut rng, blocks)).collect();
         // 64 and 128 are four and eight tile halves: they exercise `VIPERA_Q3K_PAIR`'s and
         // `VIPERA_Q3K_QUAD`'s grouped halves (run the test with each switch on and off). 80 and 96
@@ -8275,104 +8408,82 @@ mod tests {
                 .map(|_| (0..cols).map(|_| rng.unit()).collect())
                 .collect();
             let quantized: Vec<QuantizedX> = xs.iter().map(|x| QuantizedX::new(x)).collect();
-            for count in [1_usize, 4, 9] {
-                let first_row = 0;
-                let refs: Vec<&QuantizedX> = quantized.iter().collect();
-                let mut out = vec![0.0_f32; batch * count];
-                // SAFETY: whole blocks, a matching activation and row range, and the CPU feature
-                // checked above.
-                unsafe {
-                    let xs_refs: &[&QuantizedX] = &refs;
-                    let array: &[&QuantizedX] = xs_refs;
-                    match batch {
-                        4 => q3k_matvec_tiled_range::<4>(
+            let refs: Vec<&QuantizedX> = quantized.iter().collect();
+            let array: &[&QuantizedX] = &refs;
+
+            macro_rules! run_valid {
+                ($b:literal, $first:expr, $count:expr, $out:expr) => {
+                    // The safe entry refuses a window past the weights before the kernel can slice
+                    // one, so an out-of-range (first_row, count) fails here rather than in a tail.
+                    assert!(try_q3k_matvec_tiled_range::<$b>(
+                        &data,
+                        stride,
+                        $first,
+                        $count,
+                        array.try_into().expect("batch width"),
+                        $out,
+                        None,
+                    ));
+                };
+            }
+            macro_rules! run_zero {
+                ($b:literal, $first:expr, $out:expr) => {
+                    // SAFETY: a zero-row range walks no band and no tail, so no weight row is read
+                    // and no output is written. The safe entry refuses count=0 by design.
+                    unsafe {
+                        q3k_matvec_tiled_range::<$b>(
                             &data,
                             stride,
-                            first_row,
-                            count,
-                            array.try_into().expect("four"),
-                            &mut out,
+                            $first,
+                            0,
+                            array.try_into().expect("batch width"),
+                            $out,
                             None,
-                        ),
-                        16 => q3k_matvec_tiled_range::<16>(
-                            &data,
-                            stride,
-                            first_row,
-                            count,
-                            array.try_into().expect("sixteen"),
-                            &mut out,
-                            None,
-                        ),
-                        32 => q3k_matvec_tiled_range::<32>(
-                            &data,
-                            stride,
-                            first_row,
-                            count,
-                            array.try_into().expect("32"),
-                            &mut out,
-                            None,
-                        ),
-                        40 => q3k_matvec_tiled_range::<40>(
-                            &data,
-                            stride,
-                            first_row,
-                            count,
-                            array.try_into().expect("forty"),
-                            &mut out,
-                            None,
-                        ),
-                        64 => q3k_matvec_tiled_range::<64>(
-                            &data,
-                            stride,
-                            first_row,
-                            count,
-                            array.try_into().expect("sixty-four"),
-                            &mut out,
-                            None,
-                        ),
-                        80 => q3k_matvec_tiled_range::<80>(
-                            &data,
-                            stride,
-                            first_row,
-                            count,
-                            array.try_into().expect("eighty"),
-                            &mut out,
-                            None,
-                        ),
-                        96 => q3k_matvec_tiled_range::<96>(
-                            &data,
-                            stride,
-                            first_row,
-                            count,
-                            array.try_into().expect("ninety-six"),
-                            &mut out,
-                            None,
-                        ),
-                        _ => q3k_matvec_tiled_range::<128>(
-                            &data,
-                            stride,
-                            first_row,
-                            count,
-                            array.try_into().expect("128"),
-                            &mut out,
-                            None,
-                        ),
-                    }
-                }
-                for (entry, xq) in quantized.iter().enumerate() {
-                    for local in 0..count {
-                        let start = (first_row + local) * stride;
-                        // SAFETY: whole blocks and a matching activation.
-                        let want =
-                            unsafe { q3k_dot_vnni(&data[start..start + stride], &xq.q, &xq.d) };
-                        let got = out[entry * count + local];
-                        let tol = 1e-3 + 1e-4 * want.abs();
-                        assert!(
-                            (got - want).abs() <= tol,
-                            "batch {batch} count {count} row {local} entry {entry}: {got} vs {want}"
                         );
                     }
-                }
+                };
+            }
+            macro_rules! check {
+                ($b:literal) => {{
+                    for first_row in PARITY_FIRST_ROWS {
+                        for count in [1_usize, 4, 9] {
+                            let mut out = vec![0.0_f32; batch * count];
+                            run_valid!($b, first_row, count, &mut out);
+                            for (entry, xq) in quantized.iter().enumerate() {
+                                for local in 0..count {
+                                    let row = first_row + local;
+                                    let start = row * stride;
+                                    // SAFETY: whole blocks and a matching activation.
+                                    let want = unsafe {
+                                        q3k_dot_vnni(&data[start..start + stride], &xq.q, &xq.d)
+                                    };
+                                    let got = out[entry * count + local];
+                                    let tol = 1e-3 + 1e-4 * want.abs();
+                                    assert!(
+                                        (got - want).abs() <= tol,
+                                        "batch {batch} first_row={first_row} count {count} row {row} entry {entry}: {got} vs {want}"
+                                    );
+                                }
+                            }
+                        }
+                        let mut sentinel = vec![REFUSAL_SENTINEL; batch + 1];
+                        run_zero!($b, first_row, &mut sentinel);
+                        assert!(
+                            sentinel.iter().all(|v| *v == REFUSAL_SENTINEL),
+                            "batch {batch} first_row={first_row}: count=0 wrote to out"
+                        );
+                    }
+                }};
+            }
+            match batch {
+                4 => check!(4),
+                16 => check!(16),
+                32 => check!(32),
+                40 => check!(40),
+                64 => check!(64),
+                80 => check!(80),
+                96 => check!(96),
+                _ => check!(128),
             }
         }
     }
@@ -8707,8 +8818,9 @@ mod tests {
         println!("(sink {sink:.3})");
     }
 
-    /// The tiled Q5_K path must reproduce the row kernel for every batch width and row count,
-    /// including a partial last band, with `sums` taken from the same activation.
+    /// The tiled Q5_K path must reproduce the row kernel for every batch width, row offset and row
+    /// count, including a partial last band, with `sums` taken from the same activation. A zero-row
+    /// range must leave `out` untouched.
     #[test]
     fn q5k_tiled_range_matches_the_row_kernel() {
         if !vnni512_available() {
@@ -8719,9 +8831,9 @@ mod tests {
         let cols = 1536;
         let blocks = cols / 256;
         let stride = blocks * 176;
-        let rows = 11;
+        let rows = 14; // every first_row + count combination below stays inside the weight buffer
         let data: Vec<u8> = (0..rows).flat_map(|_| q5k_row(&mut rng, blocks)).collect();
-        for batch in [4_usize, 16, 40] {
+        for batch in [4_usize, 16, 32, 40, 64, 128] {
             let xs: Vec<Vec<f32>> = (0..batch)
                 .map(|_| (0..cols).map(|_| rng.unit()).collect())
                 .collect();
@@ -8729,63 +8841,91 @@ mod tests {
             let sums: Vec<Vec<f32>> = xs.iter().map(|x| crate::quant::x_sums(x)).collect();
             let refs: Vec<&QuantizedX> = quantized.iter().collect();
             let sum_refs: Vec<&[f32]> = sums.iter().map(|s| s.as_slice()).collect();
-            for count in [1_usize, 4, 9] {
-                let mut out = vec![0.0_f32; batch * count];
-                // SAFETY: whole blocks, matching activations and sums, and the CPU feature checked.
-                unsafe {
-                    macro_rules! args_for {
-                        ($n:literal) => {
-                            Q5kArgs {
-                                xs: refs.as_slice().try_into().expect("batch width"),
-                                sums: sum_refs.as_slice().try_into().expect("batch width"),
-                            }
-                        };
+
+            macro_rules! args_for {
+                () => {
+                    Q5kArgs {
+                        xs: refs.as_slice().try_into().expect("batch width"),
+                        sums: sum_refs.as_slice().try_into().expect("batch width"),
                     }
-                    match batch {
-                        4 => q5k_matvec_tiled_range::<4>(
+                };
+            }
+            macro_rules! run_valid {
+                ($b:literal, $first:expr, $count:expr, $out:expr) => {
+                    // The safe entry refuses a window past the weights before the kernel can slice
+                    // one, so an out-of-range (first_row, count) fails here rather than in a tail.
+                    assert!(try_q5k_matvec_tiled_range::<$b>(
+                        &data,
+                        stride,
+                        $first,
+                        $count,
+                        args_for!(),
+                        $out,
+                        None,
+                    ));
+                };
+            }
+            macro_rules! run_zero {
+                ($b:literal, $first:expr, $out:expr) => {
+                    // SAFETY: a zero-row range walks no band and no tail, so no weight row is read
+                    // and no output is written. The safe entry refuses count=0 by design.
+                    unsafe {
+                        q5k_matvec_tiled_range::<$b>(
                             &data,
                             stride,
+                            $first,
                             0,
-                            count,
-                            args_for!(4),
-                            &mut out,
+                            args_for!(),
+                            $out,
                             None,
-                        ),
-                        16 => q5k_matvec_tiled_range::<16>(
-                            &data,
-                            stride,
-                            0,
-                            count,
-                            args_for!(16),
-                            &mut out,
-                            None,
-                        ),
-                        _ => q5k_matvec_tiled_range::<40>(
-                            &data,
-                            stride,
-                            0,
-                            count,
-                            args_for!(40),
-                            &mut out,
-                            None,
-                        ),
-                    }
-                }
-                for (entry, xq) in quantized.iter().enumerate() {
-                    for local in 0..count {
-                        let start = local * stride;
-                        // SAFETY: whole blocks and a matching activation.
-                        let want = unsafe {
-                            q5k_dot_vnni(&data[start..start + stride], &xq.q, &xq.d, &sums[entry])
-                        };
-                        let got = out[entry * count + local];
-                        let tol = 1e-3 + 1e-4 * want.abs();
-                        assert!(
-                            (got - want).abs() <= tol,
-                            "batch {batch} count {count} row {local} entry {entry}: {got} vs {want}"
                         );
                     }
-                }
+                };
+            }
+            macro_rules! check {
+                ($b:literal) => {{
+                    for first_row in PARITY_FIRST_ROWS {
+                        for count in [1_usize, 4, 9] {
+                            let mut out = vec![0.0_f32; batch * count];
+                            run_valid!($b, first_row, count, &mut out);
+                            for (entry, xq) in quantized.iter().enumerate() {
+                                for local in 0..count {
+                                    let row = first_row + local;
+                                    let start = row * stride;
+                                    // SAFETY: whole blocks and a matching activation.
+                                    let want = unsafe {
+                                        q5k_dot_vnni(
+                                            &data[start..start + stride],
+                                            &xq.q,
+                                            &xq.d,
+                                            &sums[entry],
+                                        )
+                                    };
+                                    let got = out[entry * count + local];
+                                    let tol = 1e-3 + 1e-4 * want.abs();
+                                    assert!(
+                                        (got - want).abs() <= tol,
+                                        "batch {batch} first_row={first_row} count {count} row {row} entry {entry}: {got} vs {want}"
+                                    );
+                                }
+                            }
+                        }
+                        let mut sentinel = vec![REFUSAL_SENTINEL; batch + 1];
+                        run_zero!($b, first_row, &mut sentinel);
+                        assert!(
+                            sentinel.iter().all(|v| *v == REFUSAL_SENTINEL),
+                            "batch {batch} first_row={first_row}: count=0 wrote to out"
+                        );
+                    }
+                }};
+            }
+            match batch {
+                4 => check!(4),
+                16 => check!(16),
+                32 => check!(32),
+                40 => check!(40),
+                64 => check!(64),
+                _ => check!(128),
             }
         }
     }
