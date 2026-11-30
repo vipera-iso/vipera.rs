@@ -331,6 +331,12 @@ impl Device {
         shape: crate::layer::LayerShape,
         scale: f32,
     ) -> Result<(), ViperaError> {
+        if !crate::layer::attention_supported(shape) {
+            return Err(ViperaError::invalid_argument(format!(
+                "the decode kernel needs a head width that is a whole number of warps, got {}",
+                shape.head_dim
+            )));
+        }
         let config = LaunchConfig {
             grid_dim: (shape.heads as u32, 1, 1),
             block_dim: (shape.head_dim as u32, 1, 1),
