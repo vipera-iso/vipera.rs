@@ -38,6 +38,9 @@ pub enum GgmlType {
     Q6K,
     /// 8-bit k-quant, block of 256.
     Q8K,
+    /// 4-bit lookup-table quant with a non-linear int8 codebook, block of 32.
+    // The GGML spelling is kept verbatim so callers can match the type name from a GGUF file.
+    Iq4Nl,
 }
 
 impl GgmlType {
@@ -58,6 +61,7 @@ impl GgmlType {
             13 => Self::Q5K,
             14 => Self::Q6K,
             15 => Self::Q8K,
+            20 => Self::Iq4Nl,
             30 => Self::Bf16,
             other => {
                 return Err(ViperaError::unsupported(format!(
@@ -84,6 +88,7 @@ impl GgmlType {
             Self::Q5K => 13,
             Self::Q6K => 14,
             Self::Q8K => 15,
+            Self::Iq4Nl => 20,
             Self::Bf16 => 30,
         }
     }
@@ -106,6 +111,7 @@ impl GgmlType {
             Self::Q5K => "Q5_K",
             Self::Q6K => "Q6_K",
             Self::Q8K => "Q8_K",
+            Self::Iq4Nl => "IQ4_NL",
         }
     }
 
@@ -113,7 +119,13 @@ impl GgmlType {
     pub const fn block_size(self) -> u64 {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 => 32,
+            Self::Q4_0
+            | Self::Q4_1
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Q8_0
+            | Self::Q8_1
+            | Self::Iq4Nl => 32,
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K => 256,
         }
     }
@@ -124,6 +136,7 @@ impl GgmlType {
             Self::F32 => 4,
             Self::F16 | Self::Bf16 => 2,
             Self::Q4_0 => 18,
+            Self::Iq4Nl => 18,
             Self::Q4_1 => 20,
             Self::Q5_0 => 22,
             Self::Q5_1 => 24,
@@ -153,6 +166,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gguf_type_id_20_is_iq4_nl_not_22() {
+        assert_eq!(GgmlType::from_id(20).unwrap(), GgmlType::Iq4Nl);
+        assert_eq!(GgmlType::Iq4Nl.id(), 20);
+        assert!(GgmlType::from_id(22).is_err(), "22 is not IQ4_NL in GGUF");
+    }
+
+    #[test]
     fn ids_round_trip() {
         for ty in [
             GgmlType::F32,
@@ -161,6 +181,7 @@ mod tests {
             GgmlType::Q4_0,
             GgmlType::Q4K,
             GgmlType::Q8K,
+            GgmlType::Iq4Nl,
         ] {
             assert_eq!(GgmlType::from_id(ty.id()).unwrap(), ty);
         }
@@ -184,5 +205,8 @@ mod tests {
         assert_eq!(GgmlType::F32.byte_len(10), Some(40));
         assert_eq!(GgmlType::Q4K.byte_len(256), Some(144));
         assert_eq!(GgmlType::Q4K.byte_len(1000), None, "not a whole block");
+        assert_eq!(GgmlType::Iq4Nl.byte_len(32), Some(18));
+        assert_eq!(GgmlType::Iq4Nl.byte_len(64), Some(36));
+        assert_eq!(GgmlType::Iq4Nl.byte_len(33), None);
     }
 }

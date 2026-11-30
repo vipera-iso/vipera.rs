@@ -4,7 +4,7 @@
 //! `cols = dims[0]` values. Every block size here divides the row length of a real model.
 //!
 //! Implemented are the formats a Q4_K_M file can contain (F32, F16, Q8_0, Q4_K, Q6_K), plus scalar
-//! Q4_0 and Q8_1 prototypes. Anything else is refused by name rather than dequantized approximately:
+//! Q4_0, Q8_1 and IQ4_NL. Anything else is refused by name rather than dequantized approximately:
 //! a wrong scale convention produces fluent-looking nonsense, which is harder to notice than an error.
 
 use std::sync::Arc;
@@ -27,6 +27,7 @@ const fn block(ty: GgmlType) -> Option<(usize, usize)> {
         GgmlType::Q4K => Some((256, 144)),
         GgmlType::Q5K => Some((256, 176)),
         GgmlType::Q6K => Some((256, 210)),
+        GgmlType::Iq4Nl => Some((32, 18)),
         _ => None,
     }
 }
@@ -52,7 +53,7 @@ fn blocks<const N: usize>(data: &[u8]) -> &[[u8; N]] {
 
 fn unsupported(ty: GgmlType) -> ViperaError {
     ViperaError::unsupported(format!(
-        "the CPU backend cannot read {} weights; supported formats are F32, F16, Q4_0, Q5_0, Q8_0, Q8_1, Q3_K, Q4_K, Q5_K, and Q6_K",
+        "the CPU backend cannot read {} weights; supported formats are F32, F16, Q4_0, Q5_0, Q8_0, Q8_1, IQ4_NL, Q3_K, Q4_K, Q5_K, and Q6_K",
         ty.name()
     ))
 }
@@ -765,6 +766,39 @@ pub(crate) fn q8_1_dot(row: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
+/// The sixteen signed codebook levels an IQ4_NL nibble indexes (`ggml-quants.h`).
+const IQ4_NL_LEVELS: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Decode one 18-byte `block_iq4_nl` into its 32 values.
+///
+/// Layout: an f16 scale `d`, then sixteen bytes holding two 4-bit codes each. The low nibble of
+/// byte `j` is value `j` and the high nibble is value `j + 16`; a code indexes the fixed
+/// non-linear codebook, so each value is `d * IQ4_NL_LEVELS[code]`.
+fn iq4_nl_block(block: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(block.len(), 18);
+    debug_assert_eq!(out.len(), 32);
+    let d = read_f16(block, 0);
+    for (j, byte) in block[2..18].iter().enumerate() {
+        out[j] = d * f32::from(IQ4_NL_LEVELS[(byte & 0x0f) as usize]);
+        out[j + 16] = d * f32::from(IQ4_NL_LEVELS[(byte >> 4) as usize]);
+    }
+}
+
+/// Dot product of one IQ4_NL row with `x` (the scalar reference; no SIMD kernel).
+fn iq4_nl_dot(row: &[u8], x: &[f32]) -> f32 {
+    let mut values = [0.0_f32; 32];
+    let mut sum = 0.0_f32;
+    for (block, xb) in blocks::<18>(row).iter().zip(x.as_chunks::<32>().0) {
+        iq4_nl_block(block, &mut values);
+        for (value, xv) in values.iter().zip(xb.iter()) {
+            sum += value * xv;
+        }
+    }
+    sum
+}
+
 /// This is the reference the AVX2 kernels are checked against, and the path taken on CPUs without it.
 /// `xq`, when present, is the quantization of `x`; the formats with an integer kernel read it.
 pub(crate) fn dot_scalar(
@@ -804,6 +838,7 @@ pub(crate) fn dot_scalar(
         GgmlType::Q3K => q3k_dot(row, x),
         GgmlType::Q5K => q5k_dot(row, x),
         GgmlType::Q4K => q4k_dot(row, x, sums),
+        GgmlType::Iq4Nl => iq4_nl_dot(row, x),
         GgmlType::Q6K => match xq {
             Some(xq) => q6k_dot_q8(row, xq),
             None => q6k_dot(row, x, sums),
@@ -1224,6 +1259,11 @@ pub fn read_row(
                         out128[l + 96] = scale(is + 6) * q4 as f32;
                     }
                 }
+            }
+        }
+        GgmlType::Iq4Nl => {
+            for (block, chunk) in blocks::<18>(bytes).iter().zip(out.as_chunks_mut::<32>().0) {
+                iq4_nl_block(block, chunk);
             }
         }
         other => return Err(unsupported(other)),
@@ -3265,6 +3305,92 @@ mod tests {
 
         let x: Vec<f32> = (0..256).map(|i| (i % 13) as f32 / 13.0 - 0.5).collect();
         let dot = super::q3k_dot(&block, &x);
+        let reference: f32 = expected.iter().zip(x.iter()).map(|(w, xv)| w * xv).sum();
+        assert_eq!(dot.to_bits(), reference.to_bits());
+    }
+
+    /// Independent decode of `block_iq4_nl`. The codebook is written out again so a wrong constant
+    /// in the implementation cannot pass by sharing it, and the f16 scale is decoded arithmetically
+    /// rather than through `f16_to_f32`.
+    fn reference_iq4_nl(block: &[u8]) -> [f32; 32] {
+        const LEVELS: [i8; 16] = [
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        ];
+        let bits = u16::from_le_bytes([block[0], block[1]]);
+        let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let exponent = (bits >> 10) & 0x1f;
+        let mantissa = f32::from(bits & 0x3ff);
+        let d = if exponent == 0 {
+            sign * mantissa * 2f32.powi(-24)
+        } else {
+            sign * (1.0 + mantissa / 1024.0) * 2f32.powi(i32::from(exponent) - 15)
+        };
+        let mut out = [0.0_f32; 32];
+        for (j, byte) in block[2..18].iter().enumerate() {
+            out[j] = d * f32::from(LEVELS[usize::from(byte & 0x0f)]);
+            out[j + 16] = d * f32::from(LEVELS[usize::from(byte >> 4)]);
+        }
+        out
+    }
+
+    #[test]
+    fn iq4_nl_uses_eighteen_bytes_per_thirty_two_values() {
+        assert_eq!(row_bytes(GgmlType::Iq4Nl, 32).expect("stride"), 18);
+        assert_eq!(row_bytes(GgmlType::Iq4Nl, 96).expect("stride"), 54);
+        let err = row_bytes(GgmlType::Iq4Nl, 33).expect_err("not a whole block");
+        assert!(err.to_string().contains("32"), "{err}");
+    }
+
+    #[test]
+    fn iq4_nl_dequantizes_every_codebook_level_in_both_nibbles() {
+        // Byte j holds level j in its low nibble and level 15-j in its high nibble, so all sixteen
+        // non-uniform levels appear in each half of the block.
+        let mut block = [0_u8; 18];
+        block[0..2].copy_from_slice(&f16(0.5));
+        for j in 0..16 {
+            block[2 + j] = j as u8 | ((15 - j) as u8) << 4;
+        }
+        let mut got = [0.0_f32; 32];
+        read_row(GgmlType::Iq4Nl, &block, 32, 0, &mut got).expect("row");
+        let expected = reference_iq4_nl(&block);
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&expected));
+        assert_eq!(
+            got[0], -63.5,
+            "the first codebook level is -127, not linear"
+        );
+        assert_eq!(got[15], 56.5);
+        assert_eq!(got[16], 56.5, "the high nibble holds the reversed levels");
+        assert_eq!(got[31], -63.5);
+    }
+
+    #[test]
+    fn iq4_nl_dot_matches_a_reference_dequantization() {
+        let scales = [0.5_f32, 1.0, -0.25, 2.0];
+        let mut data = Vec::new();
+        for (b, scale) in scales.iter().enumerate() {
+            data.extend_from_slice(&f16(*scale));
+            for j in 0..16 {
+                data.push(((b * 37 + j * 11) % 256) as u8);
+            }
+        }
+        let cols = 32 * scales.len();
+        assert_eq!(
+            data.len(),
+            row_bytes(GgmlType::Iq4Nl, cols).expect("stride")
+        );
+
+        let mut got = vec![0.0_f32; cols];
+        read_row(GgmlType::Iq4Nl, &data, cols, 0, &mut got).expect("row");
+        let mut expected = Vec::with_capacity(cols);
+        for block in data.as_chunks::<18>().0 {
+            expected.extend_from_slice(&reference_iq4_nl(block));
+        }
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&expected));
+
+        let x: Vec<f32> = (0..cols).map(|i| (i % 13) as f32 / 13.0 - 0.5).collect();
+        let dot = dot_scalar(GgmlType::Iq4Nl, &data, &x, &[], None);
         let reference: f32 = expected.iter().zip(x.iter()).map(|(w, xv)| w * xv).sum();
         assert_eq!(dot.to_bits(), reference.to_bits());
     }
