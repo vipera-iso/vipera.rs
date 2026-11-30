@@ -6,7 +6,9 @@
 //! into one forward pass, which is what makes four concurrent requests one batch rather than four
 //! queueing turns. Everything else is the contract's shape: OpenAI-compatible request and response
 //! bodies, `text/event-stream` for `stream: true`, the frozen error envelope, `GET /v1/models`,
-//! `/health`, `/ready` and `/metrics`.
+//! `/health`, `/ready` and `/metrics`. The Ollama, KoboldAI and Responses routes are thin adapters:
+//! they reshape a foreign body into one the handlers below already read, then reshape the reply
+//! back; they do not add another generation path.
 //!
 //! No HTTP crate and no JSON crate: a chat endpoint is a request line, headers, one JSON body and one
 //! response, and the project keeps its dependency list empty on purpose (`research.md`, R3).
@@ -51,7 +53,7 @@ use crate::http::{
     Incoming, Request, Transport, read_request, respond, respond_error, respond_error_retry,
     respond_preflight,
 };
-use crate::json::{Json, quote};
+use crate::json::{Json, quote, stringify};
 use crate::tls::TlsSource;
 
 pub use crate::tls::tls_config;
@@ -1172,6 +1174,13 @@ fn route(
         ("POST", "/v1/chat/completions") => chat(served, stream, request, started),
         ("POST", "/v1/completions") => completions(served, stream, request, started),
         ("POST", "/v1/embeddings") => embeddings(served, stream, request),
+        ("POST", "/api/chat") => adapted(served, stream, request, started, OLLAMA_CHAT),
+        ("POST", "/api/generate") => adapted(served, stream, request, started, OLLAMA_GENERATE),
+        ("POST", "/v1/generate") => adapted(served, stream, request, started, KOBOLD_GENERATE),
+        // Both paths name the same Responses adapter; neither adds another engine path.
+        ("POST", "/v1/responses") | ("POST", "/responses") => {
+            adapted(served, stream, request, started, RESPONSES)
+        }
         ("POST", "/tokenize") => tokenize(served, stream, request),
         ("POST", "/detokenize") => detokenize(served, stream, request),
         ("GET", _) | ("POST", _) | ("PUT", _) | ("DELETE", _) | ("PATCH", _) => {
@@ -1497,6 +1506,10 @@ fn endpoint_name(path: &str) -> &'static str {
         "/v1/chat/completions" => "chat_completions",
         "/v1/completions" => "completions",
         "/v1/embeddings" => "embeddings",
+        "/api/chat" => "ollama_chat",
+        "/api/generate" => "ollama_generate",
+        "/v1/generate" => "kobold_generate",
+        "/v1/responses" | "/responses" => "responses",
         "/tokenize" => "tokenize",
         "/detokenize" => "detokenize",
         "/slots" => "slots",
@@ -1644,6 +1657,460 @@ impl Histogram {
             "{name}_bucket{{le=\"+Inf\"}} {}\n{name}_sum {}\n{name}_count {}\n",
             self.count, self.sum, self.count
         ));
+    }
+}
+
+/// A foreign protocol reduced to two translations around the handler that already exists.
+///
+/// The request is reshaped into an OpenAI body and handed to [`chat`] or [`completions`]; the JSON
+/// reply is reshaped back into the protocol's wire shape. No engine, sampler or scheduler code is
+/// duplicated. Adapters are deliberately single-shot and expose the first choice only: `stream` is
+/// normalised to `false` because an SSE frame is not a protocol JSON object.
+struct Adapter {
+    request: fn(&Json) -> Result<(&'static str, String), String>,
+    response: fn(&str) -> Result<String, String>,
+}
+
+const OLLAMA_CHAT: Adapter = Adapter {
+    request: ollama_chat_request,
+    response: ollama_chat_response,
+};
+
+const OLLAMA_GENERATE: Adapter = Adapter {
+    request: ollama_generate_request,
+    response: ollama_generate_response,
+};
+
+const KOBOLD_GENERATE: Adapter = Adapter {
+    request: kobold_request,
+    response: kobold_response,
+};
+
+const RESPONSES: Adapter = Adapter {
+    request: responses_request,
+    response: responses_response,
+};
+
+/// Captures what a handler writes so an adapter can reshape the reply before it reaches the socket.
+///
+/// The handlers only read `half_closed()` from a transport (default `false`), never `read()`, so a
+/// write-only sink is enough to run them to completion without a client.
+#[derive(Default)]
+struct Captured {
+    written: Vec<u8>,
+}
+
+impl std::io::Read for Captured {
+    fn read(&mut self, _out: &mut [u8]) -> std::io::Result<usize> {
+        Ok(0)
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.written.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Transport for Captured {}
+
+/// Copy the `model` name through, when the protocol sent one. An absent model means the served one.
+fn push_model(request: &Json, fields: &mut Vec<(String, Json)>) {
+    if let Some(model) = request.get("model").and_then(Json::as_str) {
+        fields.push(("model".to_owned(), Json::String(model.to_owned())));
+    }
+}
+
+fn push_number(value: Option<f64>, to: &str, fields: &mut Vec<(String, Json)>) {
+    if let Some(value) = value
+        && value.is_finite()
+    {
+        fields.push((to.to_owned(), Json::Number(value)));
+    }
+}
+
+fn push_u32(value: Option<u32>, to: &str, fields: &mut Vec<(String, Json)>) {
+    if let Some(value) = value {
+        fields.push((to.to_owned(), Json::Number(f64::from(value))));
+    }
+}
+
+fn at<'a>(request: &'a Json, outer: &str, key: &str) -> Option<&'a Json> {
+    request.get(outer).and_then(|object| object.get(key))
+}
+
+fn number(value: Option<&Json>) -> Option<f64> {
+    value.and_then(Json::as_f64)
+}
+
+fn integer(value: Option<&Json>) -> Option<u32> {
+    value.and_then(Json::as_u32)
+}
+
+/// Stop sequences are the one shape the protocols agree on; only the field name changes.
+fn push_stop(request: &Json, from: &str, fields: &mut Vec<(String, Json)>) {
+    if let Some(stop) = request.get(from)
+        && matches!(stop, Json::String(_) | Json::Array(_))
+    {
+        fields.push(("stop".to_owned(), stop.clone()));
+    }
+}
+
+/// Ollama's `options` object holds the knobs the OpenAI handler reads at the top level.
+fn ollama_options(request: &Json, fields: &mut Vec<(String, Json)>) {
+    push_u32(
+        integer(at(request, "options", "num_predict")),
+        "max_tokens",
+        fields,
+    );
+    push_u32(integer(at(request, "options", "top_k")), "top_k", fields);
+    push_u32(integer(at(request, "options", "seed")), "seed", fields);
+    push_number(
+        number(at(request, "options", "temperature")),
+        "temperature",
+        fields,
+    );
+    push_number(number(at(request, "options", "top_p")), "top_p", fields);
+    push_number(
+        number(at(request, "options", "repeat_penalty")),
+        "repetition_penalty",
+        fields,
+    );
+    push_number(
+        number(at(request, "options", "presence_penalty")),
+        "presence_penalty",
+        fields,
+    );
+    push_number(
+        number(at(request, "options", "frequency_penalty")),
+        "frequency_penalty",
+        fields,
+    );
+}
+
+fn ollama_chat_request(request: &Json) -> Result<(&'static str, String), String> {
+    let messages = request
+        .get("messages")
+        .and_then(Json::as_array)
+        .ok_or_else(|| "Ollama chat needs a messages array".to_owned())?;
+    if messages.is_empty() {
+        return Err("Ollama chat needs a non-empty messages array".to_owned());
+    }
+    let mut fields = Vec::new();
+    push_model(request, &mut fields);
+    fields.push(("messages".to_owned(), Json::Array(messages.to_vec())));
+    fields.push(("stream".to_owned(), Json::Bool(false)));
+    ollama_options(request, &mut fields);
+    push_stop(request, "stop", &mut fields);
+    Ok(("/v1/chat/completions", stringify(&Json::Object(fields))))
+}
+
+fn ollama_generate_request(request: &Json) -> Result<(&'static str, String), String> {
+    let prompt = request
+        .get("prompt")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "Ollama generate needs a prompt string".to_owned())?;
+    let system = request.get("system").and_then(Json::as_str).unwrap_or("");
+    // `/v1/completions` has no template slot for `system`, so a prefix is the faithful mapping.
+    let prompt = if system.is_empty() {
+        prompt.to_owned()
+    } else {
+        format!("{system}\n\n{prompt}")
+    };
+    let mut fields = vec![("prompt".to_owned(), Json::String(prompt))];
+    push_model(request, &mut fields);
+    fields.push(("stream".to_owned(), Json::Bool(false)));
+    ollama_options(request, &mut fields);
+    push_stop(request, "stop", &mut fields);
+    Ok(("/v1/completions", stringify(&Json::Object(fields))))
+}
+
+fn kobold_request(request: &Json) -> Result<(&'static str, String), String> {
+    let prompt = request
+        .get("prompt")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "KoboldAI generate needs a prompt string".to_owned())?;
+    let mut fields = vec![("prompt".to_owned(), Json::String(prompt.to_owned()))];
+    push_model(request, &mut fields);
+    fields.push(("stream".to_owned(), Json::Bool(false)));
+    push_u32(
+        integer(request.get("max_length")),
+        "max_tokens",
+        &mut fields,
+    );
+    push_number(
+        number(request.get("temperature")),
+        "temperature",
+        &mut fields,
+    );
+    push_number(number(request.get("top_p")), "top_p", &mut fields);
+    push_u32(integer(request.get("top_k")), "top_k", &mut fields);
+    push_number(
+        number(request.get("repetition_penalty")),
+        "repetition_penalty",
+        &mut fields,
+    );
+    push_stop(request, "stop_sequence", &mut fields);
+    Ok(("/v1/completions", stringify(&Json::Object(fields))))
+}
+
+/// Responses input content is a string or a list of typed text parts; chat takes plain text.
+fn responses_content(item: &Json) -> Result<String, String> {
+    match item.get("content") {
+        Some(Json::String(text)) => Ok(text.clone()),
+        Some(Json::Array(parts)) => Ok(parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Json::as_str))
+            .collect()),
+        _ => Err("each input message needs string content".to_owned()),
+    }
+}
+
+fn responses_message(role: &str, content: String) -> Json {
+    Json::Object(vec![
+        ("role".to_owned(), Json::String(role.to_owned())),
+        ("content".to_owned(), Json::String(content)),
+    ])
+}
+
+fn responses_request(request: &Json) -> Result<(&'static str, String), String> {
+    let mut messages = Vec::new();
+    if let Some(instructions) = request.get("instructions").and_then(Json::as_str)
+        && !instructions.is_empty()
+    {
+        messages.push(responses_message("system", instructions.to_owned()));
+    }
+    match request.get("input") {
+        Some(Json::String(text)) => messages.push(responses_message("user", text.clone())),
+        Some(Json::Array(items)) => {
+            for item in items {
+                let role = match item.get("role").and_then(Json::as_str) {
+                    Some("user") => "user",
+                    Some("assistant") => "assistant",
+                    // Responses calls the system prompt "developer"; chat calls it "system".
+                    Some("developer") | Some("system") => "system",
+                    other => return Err(format!("unsupported input role {other:?}")),
+                };
+                messages.push(responses_message(role, responses_content(item)?));
+            }
+        }
+        _ => return Err("input must be a string or an array of messages".to_owned()),
+    }
+    if messages.is_empty() {
+        return Err("input must not be empty".to_owned());
+    }
+    let mut fields = Vec::new();
+    push_model(request, &mut fields);
+    fields.push(("messages".to_owned(), Json::Array(messages)));
+    fields.push(("stream".to_owned(), Json::Bool(false)));
+    push_u32(
+        integer(request.get("max_output_tokens")),
+        "max_tokens",
+        &mut fields,
+    );
+    push_number(
+        number(request.get("temperature")),
+        "temperature",
+        &mut fields,
+    );
+    push_number(number(request.get("top_p")), "top_p", &mut fields);
+    Ok(("/v1/chat/completions", stringify(&Json::Object(fields))))
+}
+
+fn openai_json(body: &str) -> Result<Json, String> {
+    Json::parse(body).map_err(|error| format!("the handler replied with invalid JSON: {error}"))
+}
+
+fn first_choice(body: &Json) -> Option<&Json> {
+    body.get("choices")
+        .and_then(Json::as_array)
+        .and_then(|choices| choices.first())
+}
+
+fn chat_text(body: &Json) -> String {
+    first_choice(body)
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn completion_text(body: &Json) -> String {
+    first_choice(body)
+        .and_then(|choice| choice.get("text"))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn finish_reason_of(body: &Json) -> String {
+    first_choice(body)
+        .and_then(|choice| choice.get("finish_reason"))
+        .and_then(Json::as_str)
+        .unwrap_or("stop")
+        .to_owned()
+}
+
+fn token_counts(body: &Json) -> (u32, u32) {
+    let usage = body.get("usage");
+    let prompt = usage
+        .and_then(|usage| usage.get("prompt_tokens"))
+        .and_then(Json::as_u32)
+        .unwrap_or(0);
+    let completion = usage
+        .and_then(|usage| usage.get("completion_tokens"))
+        .and_then(Json::as_u32)
+        .unwrap_or(0);
+    (prompt, completion)
+}
+
+fn model_of(body: &Json) -> &str {
+    body.get("model").and_then(Json::as_str).unwrap_or("")
+}
+
+fn created_of(body: &Json) -> u64 {
+    body.get("created").and_then(Json::as_f64).unwrap_or(0.0) as u64
+}
+
+/// Ollama's `created_at` is RFC 3339. Deriving it from the handler's `created` seconds keeps a
+/// translation deterministic and testable instead of reading the clock a second time.
+fn ollama_created_at(seconds: u64) -> String {
+    let days = i64::try_from(seconds / 86_400).unwrap_or(i64::MAX);
+    let second_of_day = seconds % 86_400;
+    // Days since the epoch to a Gregorian date (Hinnant's civil-from-days), with no date crate.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    let year = year + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        second_of_day / 3600,
+        (second_of_day % 3600) / 60,
+        second_of_day % 60
+    )
+}
+
+fn ollama_chat_response(body: &str) -> Result<String, String> {
+    let parsed = openai_json(body)?;
+    let (prompt, completion) = token_counts(&parsed);
+    let reason = finish_reason_of(&parsed);
+    let done_reason = if reason == "length" { "length" } else { "stop" };
+    Ok(format!(
+        r#"{{"model":{},"created_at":{},"message":{{"role":"assistant","content":{}}},"done":true,"done_reason":{},"prompt_eval_count":{prompt},"eval_count":{completion}}}"#,
+        quote(model_of(&parsed)),
+        quote(&ollama_created_at(created_of(&parsed))),
+        quote(&chat_text(&parsed)),
+        quote(done_reason)
+    ))
+}
+
+fn ollama_generate_response(body: &str) -> Result<String, String> {
+    let parsed = openai_json(body)?;
+    let (prompt, completion) = token_counts(&parsed);
+    let reason = finish_reason_of(&parsed);
+    let done_reason = if reason == "length" { "length" } else { "stop" };
+    Ok(format!(
+        r#"{{"model":{},"created_at":{},"response":{},"done":true,"done_reason":{},"prompt_eval_count":{prompt},"eval_count":{completion}}}"#,
+        quote(model_of(&parsed)),
+        quote(&ollama_created_at(created_of(&parsed))),
+        quote(&completion_text(&parsed)),
+        quote(done_reason)
+    ))
+}
+
+fn kobold_response(body: &str) -> Result<String, String> {
+    let parsed = openai_json(body)?;
+    Ok(format!(
+        r#"{{"results":[{{"text":{}}}]}}"#,
+        quote(&completion_text(&parsed))
+    ))
+}
+
+fn responses_response(body: &str) -> Result<String, String> {
+    let parsed = openai_json(body)?;
+    let (input, output) = token_counts(&parsed);
+    let status = if finish_reason_of(&parsed) == "length" {
+        "incomplete"
+    } else {
+        "completed"
+    };
+    let id = parsed.get("id").and_then(Json::as_str).unwrap_or("");
+    let message_id = format!("msg_{id}");
+    Ok(format!(
+        r#"{{"id":{},"object":"response","created_at":{},"status":{},"model":{},"output":[{{"id":{},"type":"message","role":"assistant","status":"completed","content":[{{"type":"output_text","text":{},"annotations":[]}}]}}],"usage":{{"input_tokens":{input},"output_tokens":{output},"total_tokens":{}}}}}"#,
+        quote(id),
+        created_of(&parsed),
+        quote(status),
+        quote(model_of(&parsed)),
+        quote(&message_id),
+        quote(&chat_text(&parsed)),
+        input + output
+    ))
+}
+
+/// Run one foreign request through the existing handler and translate its reply back.
+fn adapted(
+    served: &Served,
+    stream: &mut dyn Transport,
+    request: &Request,
+    started: Instant,
+    adapter: Adapter,
+) -> std::io::Result<u16> {
+    let parsed = match std::str::from_utf8(&request.body) {
+        Ok(text) => match Json::parse(text) {
+            Ok(value) => value,
+            Err(message) => return respond_error(stream, 400, "invalid_request", &message),
+        },
+        Err(_) => {
+            return respond_error(stream, 400, "invalid_request", "body is not UTF-8");
+        }
+    };
+    let (path, body) = match (adapter.request)(&parsed) {
+        Ok(translated) => translated,
+        Err(message) => return respond_error(stream, 400, "invalid_request", &message),
+    };
+    let translated = Request {
+        method: request.method.clone(),
+        path: path.to_owned(),
+        headers: request.headers.clone(),
+        body: body.into_bytes(),
+    };
+    let mut sink = Captured::default();
+    let status = if path == "/v1/chat/completions" {
+        chat(served, &mut sink, &translated, started)?
+    } else {
+        completions(served, &mut sink, &translated, started)?
+    };
+    if status != 200 {
+        // The handler's error envelope is already correct; pass it through unchanged.
+        stream.write_all(&sink.written)?;
+        stream.flush()?;
+        return Ok(status);
+    }
+    let captured = String::from_utf8_lossy(&sink.written);
+    let body = captured
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or(captured.as_ref());
+    match (adapter.response)(body) {
+        Ok(shaped) => {
+            respond(stream, 200, "OK", "application/json", &shaped)?;
+            Ok(200)
+        }
+        Err(message) => respond_error(stream, 500, "server_error", &message),
     }
 }
 
@@ -2102,30 +2569,6 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct Captured {
-        written: Vec<u8>,
-    }
-
-    impl std::io::Read for Captured {
-        fn read(&mut self, _out: &mut [u8]) -> std::io::Result<usize> {
-            Ok(0)
-        }
-    }
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.written.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Transport for Captured {}
-
     #[test]
     fn token_route_errors_map_to_typed_http_responses() {
         let cases: [(TokenRouteError, &str, &str); 3] = [
@@ -2339,5 +2782,190 @@ mod tests {
         assert!(body.contains("\"kv_blocks\":2"), "{body}");
         assert!(body.contains("\"kv_bytes\":8"), "{body}");
         assert_eq!(endpoint_name("/slots"), "slots");
+    }
+
+    const CHAT_REPLY: &str = r#"{"id":"chatcmpl-abc","object":"chat.completion","created":0,"model":"local","choices":[{"index":0,"message":{"role":"assistant","content":"Xin chào"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}"#;
+    const TEXT_REPLY: &str = r#"{"id":"cmpl-abc","object":"text_completion","created":0,"model":"local","choices":[{"index":0,"text":"hello","finish_reason":"length"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#;
+
+    #[test]
+    fn ollama_chat_adapts_options_and_reply_shape() {
+        let body = Json::parse(
+            r#"{"model":"local","messages":[{"role":"user","content":"hi"}],"stream":true,"options":{"temperature":0.25,"num_predict":12,"top_k":40},"stop":["END"]}"#,
+        )
+        .expect("Ollama payload");
+        let (path, translated) = ollama_chat_request(&body).expect("translated request");
+        assert_eq!(path, "/v1/chat/completions");
+        let out = Json::parse(&translated).expect("translated JSON");
+        assert_eq!(out.get("stream").and_then(Json::as_bool), Some(false));
+        assert_eq!(out.get("temperature").and_then(Json::as_f64), Some(0.25));
+        assert_eq!(out.get("max_tokens").and_then(Json::as_u32), Some(12));
+        assert_eq!(out.get("top_k").and_then(Json::as_u32), Some(40));
+        assert_eq!(
+            out.get("messages")
+                .and_then(Json::as_array)
+                .map(|messages| messages.len()),
+            Some(1)
+        );
+        assert!(out.get("stop").is_some(), "stop survived the translation");
+
+        let shaped = ollama_chat_response(CHAT_REPLY).expect("shaped reply");
+        let reply = Json::parse(&shaped).expect("reply JSON");
+        assert_eq!(
+            reply.get("created_at").and_then(Json::as_str),
+            Some("1970-01-01T00:00:00Z")
+        );
+        assert_eq!(reply.get("done").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            reply.get("done_reason").and_then(Json::as_str),
+            Some("stop")
+        );
+        assert_eq!(
+            reply.get("prompt_eval_count").and_then(Json::as_u32),
+            Some(7)
+        );
+        assert_eq!(reply.get("eval_count").and_then(Json::as_u32), Some(3));
+        let message = reply.get("message").expect("message");
+        assert_eq!(
+            message.get("role").and_then(Json::as_str),
+            Some("assistant")
+        );
+        assert_eq!(
+            message.get("content").and_then(Json::as_str),
+            Some("Xin chào")
+        );
+    }
+
+    #[test]
+    fn ollama_generate_maps_system_prefix_and_text_reply() {
+        let body = Json::parse(
+            r#"{"model":"local","prompt":"continue","system":"be brief","stream":true,"options":{"num_predict":5},"stop":"END"}"#,
+        )
+        .expect("Ollama payload");
+        let (path, translated) = ollama_generate_request(&body).expect("translated request");
+        assert_eq!(path, "/v1/completions");
+        let out = Json::parse(&translated).expect("translated JSON");
+        assert_eq!(
+            out.get("prompt").and_then(Json::as_str),
+            Some("be brief\n\ncontinue")
+        );
+        assert_eq!(out.get("max_tokens").and_then(Json::as_u32), Some(5));
+        assert_eq!(out.get("stream").and_then(Json::as_bool), Some(false));
+
+        let shaped = ollama_generate_response(TEXT_REPLY).expect("shaped reply");
+        let reply = Json::parse(&shaped).expect("reply JSON");
+        assert_eq!(reply.get("response").and_then(Json::as_str), Some("hello"));
+        assert_eq!(reply.get("done").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            reply.get("done_reason").and_then(Json::as_str),
+            Some("length")
+        );
+        assert_eq!(
+            reply.get("prompt_eval_count").and_then(Json::as_u32),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn koboldai_generate_maps_max_length_and_results_shape() {
+        let body = Json::parse(
+            r#"{"prompt":"once","max_length":9,"temperature":0.4,"top_k":20,"stop_sequence":"END"}"#,
+        )
+        .expect("KoboldAI payload");
+        let (path, translated) = kobold_request(&body).expect("translated request");
+        assert_eq!(path, "/v1/completions");
+        let out = Json::parse(&translated).expect("translated JSON");
+        assert_eq!(out.get("max_tokens").and_then(Json::as_u32), Some(9));
+        assert_eq!(out.get("temperature").and_then(Json::as_f64), Some(0.4));
+        assert_eq!(out.get("top_k").and_then(Json::as_u32), Some(20));
+        assert_eq!(out.get("stop").and_then(Json::as_str), Some("END"));
+
+        let shaped = kobold_response(TEXT_REPLY).expect("shaped reply");
+        let reply = Json::parse(&shaped).expect("reply JSON");
+        let results = reply
+            .get("results")
+            .and_then(Json::as_array)
+            .expect("results");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].get("text").and_then(Json::as_str), Some("hello"));
+    }
+
+    #[test]
+    fn responses_aliases_share_one_adapter_and_shape() {
+        for raw in [
+            r#"{"model":"local","input":"hello","instructions":"be brief","max_output_tokens":11,"temperature":0.3}"#,
+            r#"{"model":"local","input":[{"role":"developer","content":"be brief"},{"role":"user","content":[{"type":"input_text","text":"hello"}]}],"max_output_tokens":11}"#,
+        ] {
+            let body = Json::parse(raw).expect("Responses payload");
+            let (path, translated) = responses_request(&body).expect("translated request");
+            assert_eq!(path, "/v1/chat/completions");
+            let out = Json::parse(&translated).expect("translated JSON");
+            assert_eq!(out.get("max_tokens").and_then(Json::as_u32), Some(11));
+            let messages = out
+                .get("messages")
+                .and_then(Json::as_array)
+                .expect("messages");
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| m.get("role").and_then(Json::as_str) == Some("system")),
+                "developer/instructions became a system message"
+            );
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| m.get("content").and_then(Json::as_str) == Some("hello")),
+                "input text survived both content shapes"
+            );
+        }
+        assert_eq!(endpoint_name("/v1/responses"), endpoint_name("/responses"));
+
+        let shaped = responses_response(CHAT_REPLY).expect("shaped reply");
+        let reply = Json::parse(&shaped).expect("reply JSON");
+        assert_eq!(reply.get("object").and_then(Json::as_str), Some("response"));
+        assert_eq!(
+            reply.get("status").and_then(Json::as_str),
+            Some("completed")
+        );
+        let output = reply
+            .get("output")
+            .and_then(Json::as_array)
+            .expect("output");
+        let content = output[0]
+            .get("content")
+            .and_then(Json::as_array)
+            .expect("content");
+        assert_eq!(
+            content[0].get("type").and_then(Json::as_str),
+            Some("output_text")
+        );
+        assert_eq!(
+            content[0].get("text").and_then(Json::as_str),
+            Some("Xin chào")
+        );
+        let usage = reply.get("usage").expect("usage");
+        assert_eq!(usage.get("input_tokens").and_then(Json::as_u32), Some(7));
+        assert_eq!(usage.get("output_tokens").and_then(Json::as_u32), Some(3));
+    }
+
+    #[test]
+    fn adapters_refuse_malformed_payloads_before_any_engine_call() {
+        for (translate, raw) in [
+            (
+                ollama_chat_request as fn(&Json) -> Result<(&'static str, String), String>,
+                r#"{}"#,
+            ),
+            (ollama_generate_request, r#"{}"#),
+            (kobold_request, r#"{}"#),
+            (responses_request, r#"{"input":[]}"#),
+        ] {
+            let body = Json::parse(raw).expect("payload");
+            assert!(translate(&body).is_err(), "{raw} must be refused");
+        }
+    }
+
+    #[test]
+    fn ollama_created_at_formats_a_real_date() {
+        assert_eq!(ollama_created_at(0), "1970-01-01T00:00:00Z");
+        assert_eq!(ollama_created_at(86_400 + 3_723), "1970-01-02T01:02:03Z");
     }
 }
