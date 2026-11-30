@@ -37,8 +37,10 @@ use vipera_core::planner::KvCacheType;
 use vipera_core::window::attention_window;
 use vipera_core::{PlacementPlan, PlanRequest, SystemProbe, plan};
 use vipera_errors::ViperaError;
+use vipera_runtime::pipeline::ForwardPass;
 use vipera_runtime::{
-    DEFAULT_TOKENS_PER_BLOCK, Engine, EngineConfig, Generation, KvCache, KvConfig, StepReport,
+    DEFAULT_TOKENS_PER_BLOCK, Engine, EngineConfig, Generation, KvCache, KvConfig, SequenceState,
+    StepReport,
 };
 use vipera_sampler::SamplerConfig;
 use vipera_tokenizer::Tokenizer;
@@ -543,7 +545,7 @@ pub(crate) struct Served {
     pub(crate) context_length: usize,
     pub(crate) api_key: Option<String>,
     pub(crate) rate_limit: Option<Arc<RateLimiter>>,
-    pub(crate) metrics: Mutex<Metrics>,
+    pub(crate) metrics: Arc<Mutex<Metrics>>,
     /// `None` serves plain HTTP. `Some` completes a TLS handshake before reading the request, with
     /// the certificate and key `--tls-cert` / `--tls-key` named, re-read when they change.
     tls: Option<Arc<TlsSource>>,
@@ -640,10 +642,12 @@ impl Served {
 
         let engine = Arc::new(Mutex::new(engine));
         let router = Arc::new(Router::new());
+        let metrics = Arc::new(Mutex::new(Metrics::default()));
         {
             let engine = Arc::clone(&engine);
             let router = Arc::clone(&router);
-            std::thread::spawn(move || schedule(engine, router, eos));
+            let metrics = Arc::clone(&metrics);
+            std::thread::spawn(move || schedule(engine, router, eos, metrics));
         }
 
         Ok(Served {
@@ -654,7 +658,7 @@ impl Served {
             context_length: usize::try_from(context_length).unwrap_or(usize::MAX),
             api_key,
             rate_limit: rate_limit.map(|limit| Arc::new(RateLimiter::new(limit))),
-            metrics: Mutex::new(Metrics::default()),
+            metrics,
             tls,
         })
     }
@@ -837,16 +841,128 @@ impl Drop for AdmitGuard<'_> {
     }
 }
 
+/// Which phase a step's wall time belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepPhase {
+    Prompt,
+    Decode,
+}
+
+/// Sequence state before a step. The handler holds the engine lock while it registers a route, and
+/// the scheduler holds it across this snapshot and the step, so every turn the step can see is here.
+fn step_before<F: ForwardPass>(
+    engine: &Engine<F>,
+    router: &Router,
+) -> Vec<(u64, SequenceState, usize)> {
+    let ids: Vec<u64> = router
+        .routes
+        .lock()
+        .map(|routes| routes.keys().copied().collect())
+        .unwrap_or_default();
+    ids.into_iter()
+        .filter_map(|id| {
+            engine
+                .sequence(id)
+                .map(|sequence| (id, sequence.state(), sequence.processed()))
+        })
+        .collect()
+}
+
+/// Charge a step to the work it actually did: a prompt chunk advances `processed`, while a token
+/// draw is decode work even though the engine leaves the sequence in `Prefill` until that draw
+/// happens. A sequence already in `Decode` is decode work too. A mixed batch shares one forward
+/// pass, so neither phase is charged rather than inventing a split the engine does not report.
+fn step_work<F: ForwardPass>(
+    engine: &Engine<F>,
+    before: &[(u64, SequenceState, usize)],
+    drawn: usize,
+    elapsed: Duration,
+) -> (Option<StepPhase>, u64, u64, Duration) {
+    let mut prompt_tokens = 0;
+    let mut prefill = false;
+    // The engine's `Sample` phase is private; the observable signal is a token drawn this step.
+    let mut decode = drawn > 0;
+    for (id, state, processed) in before {
+        let Some(sequence) = engine.sequence(*id) else {
+            continue;
+        };
+        match state {
+            SequenceState::Admitted | SequenceState::Prefill => {
+                let now = sequence.processed();
+                if now > *processed {
+                    prompt_tokens += (now - *processed) as u64;
+                    prefill = true;
+                }
+            }
+            SequenceState::Decode => decode = true,
+            SequenceState::Finished | SequenceState::Cancelled | SequenceState::Failed => {}
+        }
+    }
+    let phase = match (prefill, decode) {
+        (true, false) => Some(StepPhase::Prompt),
+        (false, true) => Some(StepPhase::Decode),
+        _ => None,
+    };
+    let decode_tokens = if phase == Some(StepPhase::Decode) {
+        drawn as u64
+    } else {
+        0
+    };
+    (phase, prompt_tokens, decode_tokens, elapsed)
+}
+
+/// The allocator's own wording for a cache it cannot grow. `Engine::step` turns a failed
+/// `KvCache::reserve` into a `(sequence, message)` entry in `StepReport::failed`, so the counter has
+/// to read that message rather than guess from the number of failures.
+fn is_oom_message(message: &str) -> bool {
+    message.contains("KV cache is full:") || message.contains("KV blocks but the cache has")
+}
+
+/// A step-level `Infeasible` error is a KV allocation refusal that escaped per-sequence recovery.
+fn is_oom(error: &ViperaError) -> bool {
+    matches!(error, ViperaError::Infeasible { .. }) && is_oom_message(&error.to_string())
+}
+
+/// Count each KV allocation refusal a step reported against the sequence that asked for it.
+fn record_failed_ooms(metrics: &Mutex<Metrics>, failed: &[(u64, String)]) {
+    let count = failed
+        .iter()
+        .filter(|(_, message)| is_oom_message(message))
+        .count();
+    if count > 0
+        && let Ok(mut counters) = metrics.lock()
+    {
+        for _ in 0..count {
+            counters.record_oom();
+        }
+    }
+}
+
+/// Fail the handlers waiting on a step that errored, and count a KV allocation refusal once.
+fn record_step_failure(router: &Router, metrics: &Mutex<Metrics>, error: &ViperaError) {
+    if is_oom(error)
+        && let Ok(mut counters) = metrics.lock()
+    {
+        counters.record_oom();
+    }
+    router.fail(&error.to_string());
+}
+
 /// Step the engine while turns are queued, and post each token to the handler that asked for it.
 ///
 /// One step is one forward pass over every turn the engine can batch (up to `max_batch`), so four
 /// concurrent requests share one read of the weights. When nothing is queued the thread sleeps on
 /// [`Router::wake`] instead of spinning.
-fn schedule(engine: Arc<Mutex<Engine<CpuBackend>>>, router: Arc<Router>, eos: Vec<u32>) {
+fn schedule(
+    engine: Arc<Mutex<Engine<CpuBackend>>>,
+    router: Arc<Router>,
+    eos: Vec<u32>,
+    metrics: Arc<Mutex<Metrics>>,
+) {
     loop {
         router.wait_for_work();
         loop {
-            let report = {
+            let (report, measured) = {
                 // Recover a poisoned lock like Router::wait_for_work does, instead of
                 // abandoning the scheduler forever (handlers would block indefinitely).
                 let mut engine = match engine.lock() {
@@ -856,10 +972,24 @@ fn schedule(engine: Arc<Mutex<Engine<CpuBackend>>>, router: Arc<Router>, eos: Ve
                 if !engine.has_work() {
                     break;
                 }
-                engine.step()
+                let before = step_before(&engine, &router);
+                let started = Instant::now();
+                let report = engine.step();
+                let elapsed = started.elapsed();
+                let measured = match &report {
+                    Ok(report) => Some(step_work(&engine, &before, report.tokens.len(), elapsed)),
+                    Err(_) => None,
+                };
+                (report, measured)
             };
+            if let Some((phase, prompt_tokens, decode_tokens, elapsed)) = measured
+                && let Ok(mut counters) = metrics.lock()
+            {
+                counters.record_step(phase, prompt_tokens, decode_tokens, elapsed);
+            }
             match report {
                 Ok(report) => {
+                    record_failed_ooms(&metrics, &report.failed);
                     let cancel = router.dispatch(report, &eos);
                     if !cancel.is_empty() {
                         // The engine lock was released for `dispatch`; cancel backpressured or
@@ -877,7 +1007,7 @@ fn schedule(engine: Arc<Mutex<Engine<CpuBackend>>>, router: Arc<Router>, eos: Ve
                 // The failed pass took its entries with it; the handlers still waiting are told, and
                 // the scheduler goes back to sleep until new work arrives.
                 Err(error) => {
-                    router.fail(&error.to_string());
+                    record_step_failure(&router, &metrics, &error);
                     break;
                 }
             }
@@ -1031,6 +1161,14 @@ fn route(
             respond(stream, 200, "OK", "text/plain; version=0.0.4", &body)?;
             Ok(200)
         }
+        ("GET", "/slots") => {
+            let slots = match served.engine.lock() {
+                Ok(engine) => slots_body(&engine, &served.router),
+                Err(poisoned) => slots_body(&poisoned.into_inner(), &served.router),
+            };
+            respond(stream, 200, "OK", "application/json", &slots)?;
+            Ok(200)
+        }
         ("POST", "/v1/chat/completions") => chat(served, stream, request, started),
         ("POST", "/v1/completions") => completions(served, stream, request, started),
         ("POST", "/tokenize") => tokenize(served, stream, request),
@@ -1044,6 +1182,34 @@ fn route(
             Ok(405)
         }
     }
+}
+
+/// One entry per live route: the sequence id, its real lifecycle phase, the tokens already sent
+/// through a forward pass, and the KV blocks and bytes its table holds. A finished sequence with no
+/// handler waiting is a free slot, so it is not listed.
+fn slots_body<F: ForwardPass>(engine: &Engine<F>, router: &Router) -> String {
+    let mut ids: Vec<u64> = router
+        .routes
+        .lock()
+        .map(|routes| routes.keys().copied().collect())
+        .unwrap_or_default();
+    ids.sort_unstable();
+    let kv = engine.kv();
+    let block_bytes = kv.config().block_bytes();
+    let mut slots = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(sequence) = engine.sequence(id) else {
+            continue;
+        };
+        let blocks = kv.table(id).map_or(0, |table| table.len() as u64);
+        slots.push(format!(
+            r#"{{"id":{id},"phase":{},"processed":{},"kv_blocks":{blocks},"kv_bytes":{}}}"#,
+            quote(sequence.state().as_str()),
+            sequence.processed(),
+            blocks.saturating_mul(block_bytes)
+        ));
+    }
+    format!(r#"{{"slots":[{}]}}"#, slots.join(","))
 }
 
 /// A token-route failure: either the caller sent the wrong shape, or the model's tokenizer refused
@@ -1180,6 +1346,7 @@ fn endpoint_name(path: &str) -> &'static str {
         "/v1/completions" => "completions",
         "/tokenize" => "tokenize",
         "/detokenize" => "detokenize",
+        "/slots" => "slots",
         "/v1/models" => "models",
         "/metrics" => "metrics",
         "/health" => "health",
@@ -1194,6 +1361,20 @@ pub(crate) struct Metrics {
     tokens: u64,
     duration: Histogram,
     first_token: Histogram,
+    oom_events: u64,
+    prompt_tokens: u64,
+    prompt_micros: u64,
+    decode_tokens: u64,
+    decode_micros: u64,
+}
+
+/// Tokens per second from the two measured totals. No samples means no rate, not a guessed one.
+fn rate(tokens: u64, micros: u64) -> f64 {
+    if micros == 0 {
+        0.0
+    } else {
+        tokens as f64 * 1_000_000.0 / micros as f64
+    }
 }
 
 impl Metrics {
@@ -1213,6 +1394,33 @@ impl Metrics {
         self.tokens += count;
     }
 
+    pub(crate) fn record_oom(&mut self) {
+        self.oom_events += 1;
+    }
+
+    /// Charge one step's wall time to the phase it worked on. Steps whose batch mixed prefill and
+    /// decode are not charged to either, so a rate never includes another phase's forward pass.
+    fn record_step(
+        &mut self,
+        phase: Option<StepPhase>,
+        prompt_tokens: u64,
+        decode_tokens: u64,
+        elapsed: Duration,
+    ) {
+        let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+        match phase {
+            Some(StepPhase::Prompt) => {
+                self.prompt_tokens += prompt_tokens;
+                self.prompt_micros = self.prompt_micros.saturating_add(micros);
+            }
+            Some(StepPhase::Decode) => {
+                self.decode_tokens += decode_tokens;
+                self.decode_micros = self.decode_micros.saturating_add(micros);
+            }
+            None => {}
+        }
+    }
+
     fn render(&self, kv_blocks: u64) -> String {
         let mut out = String::new();
         for ((endpoint, status), count) in &self.requests {
@@ -1226,7 +1434,31 @@ impl Metrics {
         self.first_token
             .render("vipera_time_to_first_token_seconds", &mut out);
         out.push_str(&format!("vipera_kv_blocks_in_use {kv_blocks}\n"));
-        out.push_str("vipera_oom_events_total 0\n");
+        out.push_str(&format!(
+            "vipera_prompt_tokens_total {}\n",
+            self.prompt_tokens
+        ));
+        out.push_str(&format!(
+            "vipera_decode_tokens_total {}\n",
+            self.decode_tokens
+        ));
+        out.push_str(&format!(
+            "vipera_prompt_seconds_total {:.6}\n",
+            self.prompt_micros as f64 / 1_000_000.0
+        ));
+        out.push_str(&format!(
+            "vipera_decode_seconds_total {:.6}\n",
+            self.decode_micros as f64 / 1_000_000.0
+        ));
+        out.push_str(&format!(
+            "vipera_prompt_tokens_per_second {:.3}\n",
+            rate(self.prompt_tokens, self.prompt_micros)
+        ));
+        out.push_str(&format!(
+            "vipera_decode_tokens_per_second {:.3}\n",
+            rate(self.decode_tokens, self.decode_micros)
+        ));
+        out.push_str(&format!("vipera_oom_events_total {}\n", self.oom_events));
         out
     }
 }
@@ -1265,6 +1497,7 @@ impl Histogram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vipera_runtime::pipeline::ForwardContext;
 
     fn request_with_bearer(value: Option<&str>) -> Request {
         Request {
@@ -1670,5 +1903,153 @@ mod tests {
     fn token_routes_have_their_own_metrics_names() {
         assert_eq!(endpoint_name("/tokenize"), "tokenize");
         assert_eq!(endpoint_name("/detokenize"), "detokenize");
+    }
+
+    #[test]
+    fn metrics_render_real_oom_and_phase_throughput() {
+        let mut metrics = Metrics::default();
+        metrics.record_oom();
+        metrics.record_step(Some(StepPhase::Prompt), 128, 0, Duration::from_millis(2));
+        metrics.record_step(Some(StepPhase::Decode), 0, 4, Duration::from_millis(4));
+        // A mixed batch must not be charged to either phase.
+        metrics.record_step(None, 999, 999, Duration::from_secs(1));
+        let body = metrics.render(3);
+        assert!(body.contains("vipera_oom_events_total 1\n"), "{body}");
+        assert!(body.contains("vipera_prompt_tokens_total 128\n"), "{body}");
+        assert!(body.contains("vipera_decode_tokens_total 4\n"), "{body}");
+        assert!(
+            body.contains("vipera_prompt_seconds_total 0.002000\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains("vipera_decode_seconds_total 0.004000\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains("vipera_prompt_tokens_per_second 64000.000\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains("vipera_decode_tokens_per_second 1000.000\n"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn an_infeasible_step_failure_increments_oom_only_for_allocation_errors() {
+        let router = Router::new();
+        let (sender, receiver) = mpsc::sync_channel::<Event>(1);
+        router.register(7, sender, true);
+        let metrics = Mutex::new(Metrics::default());
+        record_step_failure(
+            &router,
+            &metrics,
+            &ViperaError::invalid_argument("a prompt needs at least one token"),
+        );
+        assert!(
+            metrics
+                .lock()
+                .expect("metrics")
+                .render(0)
+                .contains("vipera_oom_events_total 0\n")
+        );
+        assert!(
+            matches!(receiver.try_recv(), Ok(Event::Failed(_))),
+            "every failed step still tells its handler"
+        );
+        record_step_failure(
+            &router,
+            &metrics,
+            &ViperaError::infeasible("KV cache is full: 8 blocks in use, 9 needed for sequence 7"),
+        );
+        let body = metrics.lock().expect("metrics").render(0);
+        assert!(body.contains("vipera_oom_events_total 1\n"), "{body}");
+    }
+
+    #[test]
+    fn a_reported_kv_refusal_increments_oom_once_per_sequence() {
+        let metrics = Mutex::new(Metrics::default());
+        let oom =
+            ViperaError::infeasible("KV cache is full: 8 blocks in use, 9 needed for sequence 7")
+                .to_string();
+        let failed = vec![
+            (7, oom.clone()),
+            (9, oom),
+            (
+                11,
+                "infeasible placement: a 99999 token prompt needs 6250 KV blocks".to_owned(),
+            ),
+        ];
+        record_failed_ooms(&metrics, &failed);
+        let body = metrics.lock().expect("metrics").render(0);
+        assert!(body.contains("vipera_oom_events_total 2\n"), "{body}");
+    }
+
+    /// A forward pass that needs no model: it only has to answer for the token ids the fake engine
+    /// asks about, so `/slots` can be checked without loading a GGUF.
+    struct SlotForward;
+
+    impl ForwardPass for SlotForward {
+        fn logits(&mut self, _context: &mut ForwardContext<'_>) -> Result<Vec<f32>, ViperaError> {
+            Ok(vec![0.0, 1.0])
+        }
+    }
+
+    #[test]
+    fn step_work_charges_prefill_and_sample_to_their_own_phase() {
+        let cache = KvCache::new(KvConfig::new(1, 4, 8).expect("config")).expect("cache");
+        let mut engine = Engine::new(cache, SlotForward, EngineConfig::default());
+        let id = engine.admit(&[1, 2, 3, 4, 5], 2).expect("admit");
+        let router = Router::new();
+        let (sender, _receiver) = mpsc::sync_channel::<Event>(EVENT_QUEUE_CAPACITY);
+        router.register(id, sender, true);
+
+        let before = step_before(&engine, &router);
+        engine.enqueue(id).expect("enqueue");
+        engine.step().expect("prefill");
+        let (phase, prompt, decode, _) = step_work(&engine, &before, 0, Duration::from_millis(1));
+        assert_eq!(phase, Some(StepPhase::Prompt));
+        assert_eq!(prompt, 5, "the whole prompt went through the forward pass");
+        assert_eq!(decode, 0);
+
+        let before = step_before(&engine, &router);
+        engine.step().expect("sample");
+        let (phase, prompt, decode, _) = step_work(&engine, &before, 1, Duration::from_millis(1));
+        assert_eq!(phase, Some(StepPhase::Decode));
+        assert_eq!(prompt, 0, "sampling does not compute prompt tokens");
+        assert_eq!(decode, 1);
+    }
+
+    #[test]
+    fn slots_report_live_sequence_phase_and_kv_usage() {
+        let cache = KvCache::new(KvConfig::new(1, 4, 8).expect("config")).expect("cache");
+        let mut engine = Engine::new(cache, SlotForward, EngineConfig::default());
+        let id = engine.admit(&[1, 2, 3, 4, 5], 2).expect("admit");
+        let router = Router::new();
+        let (sender, _receiver) = mpsc::sync_channel::<Event>(EVENT_QUEUE_CAPACITY);
+        router.register(id, sender, true);
+
+        let admitted = slots_body(&engine, &router);
+        assert!(
+            admitted.contains(&format!(
+                r#"{{"id":{id},"phase":"admitted","processed":0,"kv_blocks":0,"kv_bytes":0}}"#
+            )),
+            "{admitted}"
+        );
+
+        engine.enqueue(id).expect("enqueue");
+        // `Engine::step` draws for turns whose logits it just computed in the same step, so after
+        // this one step the sequence is live in decode with one token drawn. A second step would
+        // compute that token and draw the last one of the two-token budget, ending the turn.
+        engine.step().expect("prefill and first draw");
+        let body = slots_body(&engine, &router);
+        assert!(
+            body.contains(&format!(r#""id":{id},"phase":"decode""#)),
+            "{body}"
+        );
+        assert!(body.contains("\"processed\":5"), "{body}");
+        assert!(body.contains("\"kv_blocks\":2"), "{body}");
+        assert!(body.contains("\"kv_bytes\":8"), "{body}");
+        assert_eq!(endpoint_name("/slots"), "slots");
     }
 }
