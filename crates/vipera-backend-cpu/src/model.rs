@@ -29,6 +29,15 @@ use crate::quant::{self, Fusion, f32_to_f16};
 /// spill registers at 16 but the weight read saved dominates on prefill.
 const MAX_BATCH: usize = 128;
 
+/// The largest value a single model dimension may take at load.
+///
+/// The widest dimension of a current model is its vocabulary: 256k on Gemma 3, 151,936 on Qwen3.
+/// Four times that leaves room for the next generation while keeping every size derived from the
+/// dimensions — the `MAX_BATCH`-wide scratch rows, a per-token KV row for every layer — small
+/// enough to validate with `checked_mul` instead of wrapping `usize` and handing the forward pass
+/// a short buffer. See [`ModelConfig::checked_dims`].
+const MAX_DIM: usize = 1 << 20;
+
 /// Positions one prompt chunk computes, which is [`MAX_BATCH`] except where a narrower chunk is
 /// faster.
 ///
@@ -200,14 +209,72 @@ impl ModelConfig {
     }
 
     /// Bytes one position occupies at a given cache type, or `None` when this model's head width
-    /// cannot be stored that way (a block quant needs a width divisible by 32).
+    /// cannot be stored that way (a block quant needs a width divisible by 32) or the size does not
+    /// fit 64 bits.
     pub fn kv_bytes_per_token_for(&self, ty: KvCacheType) -> Option<u64> {
         let layout = KvLayout::of(ty)?;
-        let width = self.kv_heads * self.head_dim;
+        let width = self.kv_heads.checked_mul(self.head_dim)?;
         if layout == KvLayout::Q8_0 && !width.is_multiple_of(32) {
             return None;
         }
-        Some((2 * self.layers) as u64 * layout.bytes_per_row(width) as u64)
+        let layers = u64::try_from(self.layers).ok()?;
+        let row = u64::try_from(layout.bytes_per_row(width)).ok()?;
+        layers.checked_mul(2)?.checked_mul(row)
+    }
+
+    /// Reject dimensions whose derived sizes cannot be computed without wrapping `usize`.
+    ///
+    /// The scratch buffers and a per-token KV row are products of the dimensions and fixed widths
+    /// (`MAX_BATCH`, K and V). In release an overflowing product wraps, the allocation comes out
+    /// short, and the first pass writes past it. Every product is computed here with `checked_mul`
+    /// and refused with a typed error, and every dimension is held under [`MAX_DIM`] so the check
+    /// is not a formality that one absurd value can skip past.
+    fn checked_dims(&self) -> Result<(), ViperaError> {
+        for (name, value) in [
+            ("layers", self.layers),
+            ("hidden", self.hidden),
+            ("heads", self.heads),
+            ("kv_heads", self.kv_heads),
+            ("head_dim", self.head_dim),
+            ("ffn", self.ffn),
+            ("vocab", self.vocab),
+        ] {
+            if value == 0 {
+                return Err(ViperaError::unsupported(format!(
+                    "the model declares {name} = 0"
+                )));
+            }
+            if value > MAX_DIM {
+                return Err(ViperaError::unsupported(format!(
+                    "the model declares {name} = {value}, above the {MAX_DIM}-entry limit"
+                )));
+            }
+        }
+        let query = self.heads.checked_mul(self.head_dim).ok_or_else(|| {
+            ViperaError::unsupported("heads * head_dim does not fit this build's address space")
+        })?;
+        let kv = self.kv_heads.checked_mul(self.head_dim).ok_or_else(|| {
+            ViperaError::unsupported("kv_heads * head_dim does not fit this build's address space")
+        })?;
+        let sizes = [
+            ("MAX_BATCH * hidden", MAX_BATCH.checked_mul(self.hidden)),
+            ("MAX_BATCH * heads * head_dim", MAX_BATCH.checked_mul(query)),
+            ("MAX_BATCH * kv_heads * head_dim", MAX_BATCH.checked_mul(kv)),
+            ("MAX_BATCH * ffn", MAX_BATCH.checked_mul(self.ffn)),
+            ("MAX_BATCH * vocab", MAX_BATCH.checked_mul(self.vocab)),
+            (
+                "2 * layers * kv_heads * head_dim",
+                2usize
+                    .checked_mul(self.layers)
+                    .and_then(|count| count.checked_mul(kv)),
+            ),
+        ];
+        for (name, size) in sizes {
+            size.ok_or_else(|| {
+                ViperaError::unsupported(format!("{name} does not fit this build's address space"))
+            })?;
+        }
+        Ok(())
     }
 
     /// Derive the layout from the number of bytes the runtime reserved per position.
@@ -215,13 +282,22 @@ impl ModelConfig {
     /// The runtime only carries the geometry; comparing it with both layouts this backend can write
     /// means a cache planned as `q8_0` is written as `q8_0`, and anything else is refused by name.
     fn kv_layout(&self, bytes_per_token: usize) -> Result<KvLayout, ViperaError> {
-        let width = self.kv_heads * self.head_dim;
+        let width = self.kv_heads.checked_mul(self.head_dim).ok_or_else(|| {
+            ViperaError::unsupported("kv_heads * head_dim does not fit this build's address space")
+        })?;
         let mut expected = Vec::new();
         for layout in [KvLayout::F16, KvLayout::Q8_0] {
             if layout == KvLayout::Q8_0 && !width.is_multiple_of(32) {
                 continue;
             }
-            let bytes = 2 * self.layers * layout.bytes_per_row(width);
+            let bytes = 2usize
+                .checked_mul(self.layers)
+                .and_then(|count| count.checked_mul(layout.bytes_per_row(width)))
+                .ok_or_else(|| {
+                    ViperaError::unsupported(
+                        "a per-token KV row does not fit this build's address space",
+                    )
+                })?;
             if bytes == bytes_per_token {
                 return Ok(layout);
             }
@@ -584,6 +660,7 @@ impl CpuBackend {
             weights.set_q4k8(packed);
         }
         let config = ModelConfig::from_gguf(file)?;
+        config.checked_dims()?;
         let architecture = file
             .metadata
             .get("general.architecture")
@@ -1566,11 +1643,15 @@ impl ModelConfig {
             )));
         }
         let key = |suffix: &str| format!("{architecture}.{suffix}");
-        let u64_of = |suffix: &str| {
-            file.metadata
-                .get(&key(suffix))
-                .and_then(Value::as_u64)
-                .map(|value| value as usize)
+        let u64_of = |suffix: &str| -> Result<Option<usize>, ViperaError> {
+            match file.metadata.get(&key(suffix)).and_then(Value::as_u64) {
+                Some(value) => usize::try_from(value).map(Some).map_err(|_| {
+                    ViperaError::unsupported(format!(
+                        "{architecture}.{suffix} = {value} does not fit this build's address space"
+                    ))
+                }),
+                None => Ok(None),
+            }
         };
         let f32_of = |suffix: &str, fallback: f32| {
             file.metadata
@@ -1579,17 +1660,17 @@ impl ModelConfig {
                 .unwrap_or(fallback)
         };
 
-        let layers = u64_of("block_count").ok_or_else(|| {
+        let layers = u64_of("block_count")?.ok_or_else(|| {
             ViperaError::unsupported(format!("{architecture}.block_count is missing"))
         })?;
-        let hidden = u64_of("embedding_length").ok_or_else(|| {
+        let hidden = u64_of("embedding_length")?.ok_or_else(|| {
             ViperaError::unsupported(format!("{architecture}.embedding_length is missing"))
         })?;
-        let heads = u64_of("attention.head_count").ok_or_else(|| {
+        let heads = u64_of("attention.head_count")?.ok_or_else(|| {
             ViperaError::unsupported(format!("{architecture}.attention.head_count is missing"))
         })?;
-        let kv_heads = u64_of("attention.head_count_kv").unwrap_or(heads);
-        let ffn = u64_of("feed_forward_length").ok_or_else(|| {
+        let kv_heads = u64_of("attention.head_count_kv")?.unwrap_or(heads);
+        let ffn = u64_of("feed_forward_length")?.ok_or_else(|| {
             ViperaError::unsupported(format!("{architecture}.feed_forward_length is missing"))
         })?;
         let vocab = file
@@ -1597,13 +1678,15 @@ impl ModelConfig {
             .iter()
             .find(|tensor| tensor.name == "token_embd.weight")
             .and_then(|tensor| tensor.dims.get(1))
-            .map(|value| *value as usize)
             .ok_or_else(|| ViperaError::unsupported("model has no token_embd.weight"))?;
+        let vocab = usize::try_from(*vocab).map_err(|_| {
+            ViperaError::unsupported("token_embd.weight's vocabulary does not fit this build")
+        })?;
 
         // qwen3 states the head width explicitly (`attention.key_length`); qwen2 and llama leave it
         // implicit as `hidden / heads`. They agree on every model here, and reading it lets a head
         // narrower than the average still load.
-        let head_dim = match u64_of("attention.key_length") {
+        let head_dim = match u64_of("attention.key_length")? {
             Some(explicit) => explicit,
             None => {
                 if heads == 0 || hidden % heads != 0 {
@@ -1670,8 +1753,8 @@ impl ModelConfig {
                     RopeScaling {
                         kind,
                         factor,
-                        original_context: u64_of("rope.scaling.original_context_length")
-                            .or_else(|| u64_of("context_length"))
+                        original_context: u64_of("rope.scaling.original_context_length")?
+                            .or(u64_of("context_length")?)
                             .unwrap_or(0),
                         attn_factor: f32_of("rope.scaling.attn_factor", 1.0),
                         beta_fast: f32_of("rope.scaling.yarn_beta_fast", 32.0),
@@ -7969,6 +8052,66 @@ mod tests {
             scratch.attn.len() > MAX_BATCH * config.hidden,
             "the test shape has to expose the old `hidden` sizing"
         );
+    }
+
+    #[test]
+    fn a_dimension_above_the_load_cap_is_refused() {
+        let config = ModelConfig {
+            vocab: MAX_DIM + 1,
+            ..tiny_config()
+        };
+        let error = config
+            .checked_dims()
+            .expect_err("a 1M+ vocabulary is not a model");
+        assert!(error.to_string().contains("vocab"), "{error}");
+        assert!(error.to_string().contains("limit"), "{error}");
+        tiny_config()
+            .checked_dims()
+            .expect("the tiny shape is valid");
+    }
+
+    #[test]
+    fn a_zero_dimension_is_refused() {
+        let config = ModelConfig {
+            heads: 0,
+            ..tiny_config()
+        };
+        let error = config
+            .checked_dims()
+            .expect_err("zero heads has no query to compute");
+        assert!(error.to_string().contains("heads = 0"), "{error}");
+    }
+
+    #[test]
+    fn the_per_token_kv_size_refuses_to_wrap() {
+        // `ModelConfig` fields are public, so these helpers have to stay safe for a config that
+        // never went through `checked_dims`: an overflowing size means "no such layout", not a
+        // wrapped number the runtime then trusts.
+        let config = ModelConfig {
+            layers: usize::MAX,
+            ..tiny_config()
+        };
+        assert_eq!(config.kv_bytes_per_token_for(KvCacheType::F16), None);
+        let error = config
+            .kv_layout(68)
+            .expect_err("the size cannot be computed");
+        assert!(error.to_string().contains("address space"), "{error}");
+    }
+
+    fn tiny_config() -> ModelConfig {
+        ModelConfig {
+            layers: 1,
+            hidden: 32,
+            heads: 1,
+            kv_heads: 1,
+            head_dim: 32,
+            ffn: 64,
+            vocab: 8,
+            rms_eps: 1e-6,
+            rope_base: 10_000.0,
+            rope_scaling: RopeScaling::NONE,
+            rope_layout: RopeLayout::NeoX,
+        }
     }
 
     #[test]
