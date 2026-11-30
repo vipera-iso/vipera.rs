@@ -14,11 +14,19 @@
 //! that a failure.
 
 mod common;
+#[path = "common/oracle.rs"]
+mod oracle;
 
 use std::time::Instant;
 
 use vipera_backend_gpu::Device;
 use vipera_backend_gpu::layer::LayerShape;
+
+/// Absolute tolerance against the f64 CPU oracle (numeric policy, not bit-exact): at the longest
+/// history here (4096 rows) the worst-case rounding of a running f32 sum of bounded terms is
+/// `N * 2^-24 * max|term|`, about `1.2e-4` for these rows. `5e-4` leaves a margin over that bound
+/// and is still far below the change a wrong cache index, scale or chunk boundary would produce.
+const ATTN_ABS_TOL: f32 = 5e-4;
 
 /// Qwen3-14B's attention shape: 40 query heads, 8 KV heads, head width 128.
 fn shape(max_positions: usize) -> LayerShape {
@@ -88,6 +96,19 @@ fn shared_attention_matches_the_per_head_kernel() {
             .unwrap();
         let a = per_head.download(&device).unwrap();
         let b = shared.download(&device).unwrap();
+        let reference = oracle::attention_reference(&q, &k, &v, shape, positions, scale);
+        oracle::assert_abs_close(
+            &format!("positions {positions}, per-head vs cpu"),
+            &a,
+            &reference,
+            ATTN_ABS_TOL,
+        );
+        oracle::assert_abs_close(
+            &format!("positions {positions}, shared vs cpu"),
+            &b,
+            &reference,
+            ATTN_ABS_TOL,
+        );
         let worst = a
             .iter()
             .zip(&b)
@@ -96,10 +117,6 @@ fn shared_attention_matches_the_per_head_kernel() {
         let largest = a.iter().fold(0.0_f32, |acc, v| acc.max(v.abs()));
         println!(
             "positions {positions}: worst |per_head - shared| = {worst:.2e} on outputs up to {largest:.3}"
-        );
-        assert!(
-            b.iter().all(|v| v.is_finite()),
-            "the shared kernel produced non-finite values"
         );
         assert!(
             worst < 1e-5 * largest.max(1.0),
@@ -147,6 +164,19 @@ fn split_attention_matches_the_per_head_kernel() {
             .unwrap();
         let a = per_head.download(&device).unwrap();
         let b = split.download(&device).unwrap();
+        let reference = oracle::attention_reference(&q, &k, &v, shape, positions, scale);
+        oracle::assert_abs_close(
+            &format!("positions {positions}, per-head vs cpu"),
+            &a,
+            &reference,
+            ATTN_ABS_TOL,
+        );
+        oracle::assert_abs_close(
+            &format!("positions {positions}, split ({written} chunks) vs cpu"),
+            &b,
+            &reference,
+            ATTN_ABS_TOL,
+        );
         let worst = a
             .iter()
             .zip(&b)
@@ -155,10 +185,6 @@ fn split_attention_matches_the_per_head_kernel() {
         let largest = a.iter().fold(0.0_f32, |acc, v| acc.max(v.abs()));
         println!(
             "positions {positions} in {written} chunks: worst |per_head - split| = {worst:.2e} on outputs up to {largest:.3}"
-        );
-        assert!(
-            b.iter().all(|v| v.is_finite()),
-            "the split kernel produced non-finite values"
         );
         assert!(
             worst < 1e-5 * largest.max(1.0),
@@ -200,13 +226,14 @@ fn sweep(device: &Device, label: &str, shape: LayerShape) {
     let scale = 1.0 / (shape.head_dim as f32).sqrt();
     let chunk = 128usize;
     let chunks = shape.max_positions.div_ceil(chunk);
-    let dq = device.upload(&rows(shape.query_width(), 1)).unwrap();
-    let dk = device
-        .upload(&rows(shape.max_positions * kv_width, 2))
-        .unwrap();
-    let dv = device
-        .upload(&rows(shape.max_positions * kv_width, 3))
-        .unwrap();
+    // The same host rows feed the device and the CPU oracle: every comparison below is between
+    // the kernel and the exact arithmetic on these bytes, not between two device arms alone.
+    let q = rows(shape.query_width(), 1);
+    let k = rows(shape.max_positions * kv_width, 2);
+    let v = rows(shape.max_positions * kv_width, 3);
+    let dq = device.upload(&q).unwrap();
+    let dk = device.upload(&k).unwrap();
+    let dv = device.upload(&v).unwrap();
     let mut per_head = device.alloc::<f32>(shape.query_width()).unwrap();
     let mut shared = device.alloc::<f32>(shape.query_width()).unwrap();
     let mut split = device.alloc::<f32>(shape.query_width()).unwrap();
@@ -297,5 +324,22 @@ fn sweep(device: &Device, label: &str, shape: LayerShape) {
             (per - cut) / per * 100.0,
             per / cut
         );
+
+        // The timing loop leaves the last computed row in each output buffer. Check every arm at
+        // this depth against the host reference: at 2048 and 4096 this is the assertion the sweep
+        // used to be missing, so a wrong chunk boundary or cache index fails instead of producing
+        // a plausible-looking timing.
+        let reference = oracle::attention_reference(&q, &k, &v, shape, positions, scale);
+        let arm = |name: &str, buffer: &vipera_backend_gpu::DeviceBuffer<f32>| {
+            oracle::assert_abs_close(
+                &format!("{label}, {positions} positions, {name} vs cpu"),
+                &buffer.download(device).unwrap(),
+                &reference,
+                ATTN_ABS_TOL,
+            );
+        };
+        arm("per-head", &per_head);
+        arm("shared", &shared);
+        arm("split", &split);
     }
 }

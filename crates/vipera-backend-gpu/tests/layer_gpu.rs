@@ -8,10 +8,14 @@
 //! ```
 
 mod common;
+#[path = "common/oracle.rs"]
+mod oracle;
 
 use std::time::Instant;
 
+use vipera_backend_cpu::quant;
 use vipera_backend_gpu::layer::{GpuLayer, LayerShape, LayerWeights, Packed, force_split};
+use vipera_backend_gpu::q8::Q8;
 use vipera_core::gguf::{GgmlType, GgufFile, Value};
 
 fn f32s(file: &GgufFile, bytes: &[u8], name: &str) -> Vec<f32> {
@@ -91,6 +95,244 @@ fn meta_f32(file: &GgufFile, key: &str, fallback: f32) -> f32 {
                 .map(|value| value as f32)
         })
         .unwrap_or(fallback)
+}
+
+/// Numeric policy, not bit-exact: the host oracle dequantizes with the CPU backend's own kernels,
+/// feeds Q4_K rows the same dequantized Q8 activations the device builds, and evaluates norms,
+/// RoPE, softmax and residual adds in f64. A single Q4_K row is held to 2e-5 relative in
+/// `q4k_parity.rs`; a layer chains 19 projections and two softmaxes, so 5e-3 absolute is a
+/// conservative bound for outputs of order one. It still fails any structural error (a wrong
+/// tensor, KV head, rotation or projection) by orders of magnitude.
+const LAYER_ABS_TOL: f32 = 5e-3;
+
+/// One projection of the host-side layer.
+enum CpuMatrix<'a> {
+    /// Q4_K bytes, fed the same 32-wide i8 activations the device kernel builds.
+    Q4 {
+        data: &'a [u8],
+        rows: usize,
+        cols: usize,
+    },
+    /// Q6_K rows dequantized once to f32: the device kernel takes f32 activations here.
+    Float {
+        data: Vec<u8>,
+        rows: usize,
+        cols: usize,
+    },
+}
+
+impl<'a> CpuMatrix<'a> {
+    fn load(file: &GgufFile, bytes: &'a [u8], name: &str) -> Self {
+        let info = file
+            .tensors
+            .iter()
+            .find(|tensor| tensor.name == name)
+            .unwrap_or_else(|| panic!("missing tensor {name}"));
+        let start = file.data_offset as usize + info.offset as usize;
+        let len = info.byte_len().expect("length") as usize;
+        let raw = &bytes[start..start + len];
+        let cols = *info.dims.first().expect("dims") as usize;
+        match info.ty {
+            GgmlType::Q4K => {
+                let stride = quant::row_bytes(GgmlType::Q4K, cols).expect("q4k row bytes");
+                Self::Q4 {
+                    data: raw,
+                    rows: len / stride,
+                    cols,
+                }
+            }
+            GgmlType::Q6K => {
+                let stride = quant::row_bytes(GgmlType::Q6K, cols).expect("q6k row bytes");
+                let rows = len / stride;
+                let values =
+                    quant::dequantize(GgmlType::Q6K, raw, cols, rows).expect("cpu q6k dequant");
+                let mut data = Vec::with_capacity(values.len() * 4);
+                for value in values {
+                    data.extend_from_slice(&value.to_le_bytes());
+                }
+                Self::Float { data, rows, cols }
+            }
+            other => panic!("{name} is {other:?}"),
+        }
+    }
+
+    fn project(&self, x: &[f32]) -> Vec<f32> {
+        match self {
+            Self::Q4 { data, rows, cols } => {
+                let mut out = vec![0.0_f32; *rows];
+                // The device never dots the raw f32 row: quantize_q8 rounds each 32-wide group to
+                // i8 with scale max|x|/127, and the affine `dmin` term uses `x.d[g] * x.s[g]` —
+                // the sum of those *quantized* ints, not the sum of the original floats.
+                // `quant::matvec` builds its own QuantizedX from the f32 values it is given and
+                // derives the dmin sum from them, so feed it the dequantized Q8 values. Then both
+                // kernels dot the same integers and use the same dmin sum; passing raw `x` here
+                // leaves the dmin term unquantized and moves a layer row by ~5e-2.
+                let q8 = Q8::quantize(x);
+                let mut activations = Vec::with_capacity(q8.qs.len());
+                for (group, scale) in q8.d.iter().enumerate() {
+                    for &quantum in &q8.qs[group * 32..][..32] {
+                        activations.push(f32::from(quantum) * scale);
+                    }
+                }
+                quant::matvec(GgmlType::Q4K, data, *cols, *rows, &activations, &mut out)
+                    .expect("cpu q4k matvec");
+                out
+            }
+            Self::Float { data, rows, cols } => {
+                let mut out = vec![0.0_f32; *rows];
+                quant::matvec(GgmlType::F32, data, *cols, *rows, x, &mut out)
+                    .expect("cpu f32 matvec");
+                out
+            }
+        }
+    }
+}
+
+/// The same decoder layer, run on the host for the oracle comparison.
+struct CpuLayer<'a> {
+    shape: LayerShape,
+    attn_norm: &'a [f32],
+    ffn_norm: &'a [f32],
+    matrices: [CpuMatrix<'a>; 7],
+    biases: [Option<&'a [f32]>; 3],
+    k_cache: Vec<f32>,
+    v_cache: Vec<f32>,
+}
+
+impl<'a> CpuLayer<'a> {
+    fn new(
+        file: &GgufFile,
+        bytes: &'a [u8],
+        shape: LayerShape,
+        attn_norm: &'a [f32],
+        ffn_norm: &'a [f32],
+        biases: [Option<&'a [f32]>; 3],
+    ) -> Self {
+        let matrices = [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_v.weight",
+            "blk.0.attn_output.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_up.weight",
+            "blk.0.ffn_down.weight",
+        ]
+        .map(|name| CpuMatrix::load(file, bytes, name));
+        let cached = shape.max_positions * shape.kv_width();
+        Self {
+            shape,
+            attn_norm,
+            ffn_norm,
+            matrices,
+            biases,
+            k_cache: vec![0.0_f32; cached],
+            v_cache: vec![0.0_f32; cached],
+        }
+    }
+
+    fn step(&mut self, x: &[f32], position: usize) -> Vec<f32> {
+        let shape = self.shape;
+        let normed = rmsnorm(x, self.attn_norm, shape.epsilon);
+        let mut q = self.matrices[0].project(&normed);
+        let mut k = self.matrices[1].project(&normed);
+        let mut v = self.matrices[2].project(&normed);
+        for (vector, bias) in [
+            (&mut q, self.biases[0]),
+            (&mut k, self.biases[1]),
+            (&mut v, self.biases[2]),
+        ] {
+            if let Some(bias) = bias {
+                assert_eq!(vector.len(), bias.len(), "QKV bias width");
+                for (value, shift) in vector.iter_mut().zip(bias) {
+                    *value += shift;
+                }
+            }
+        }
+        rope(
+            &mut q,
+            position,
+            shape.heads,
+            shape.head_dim,
+            shape.rope_base,
+        );
+        rope(
+            &mut k,
+            position,
+            shape.kv_heads,
+            shape.head_dim,
+            shape.rope_base,
+        );
+        let kv = shape.kv_width();
+        self.k_cache[position * kv..][..kv].copy_from_slice(&k);
+        self.v_cache[position * kv..][..kv].copy_from_slice(&v);
+
+        let positions = position + 1;
+        let scale = 1.0 / (shape.head_dim as f32).sqrt();
+        let attn = oracle::attention_reference(
+            &q,
+            &self.k_cache[..positions * kv],
+            &self.v_cache[..positions * kv],
+            shape,
+            positions,
+            scale,
+        );
+        let projection = self.matrices[3].project(&attn);
+        let residual: Vec<f32> = x
+            .iter()
+            .zip(&projection)
+            .map(|(&left, &right)| left + right)
+            .collect();
+
+        let normed = rmsnorm(&residual, self.ffn_norm, shape.epsilon);
+        let gate = self.matrices[4].project(&normed);
+        let up = self.matrices[5].project(&normed);
+        let activated: Vec<f32> = gate
+            .iter()
+            .zip(&up)
+            .map(|(&gate, &up)| {
+                let gate = f64::from(gate);
+                (gate / (1.0 + (-gate).exp()) * f64::from(up)) as f32
+            })
+            .collect();
+        let down = self.matrices[6].project(&activated);
+        residual
+            .iter()
+            .zip(&down)
+            .map(|(&left, &right)| left + right)
+            .collect()
+    }
+}
+
+fn rmsnorm(x: &[f32], weight: &[f32], epsilon: f32) -> Vec<f32> {
+    assert_eq!(x.len(), weight.len(), "norm width");
+    let mean = x
+        .iter()
+        .map(|value| f64::from(*value) * f64::from(*value))
+        .sum::<f64>()
+        / x.len() as f64;
+    let inverse = 1.0 / (mean + f64::from(epsilon)).sqrt();
+    x.iter()
+        .zip(weight)
+        .map(|(&value, &scale)| (f64::from(value) * inverse * f64::from(scale)) as f32)
+        .collect()
+}
+
+fn rope(vector: &mut [f32], position: usize, heads: usize, head_dim: usize, base: f32) {
+    let half = head_dim / 2;
+    for head in 0..heads {
+        let row = &mut vector[head * head_dim..][..head_dim];
+        let (low_half, high_half) = row.split_at_mut(half);
+        for (index, (low_slot, high_slot)) in
+            low_half.iter_mut().zip(high_half.iter_mut()).enumerate()
+        {
+            let exponent = 2.0 * index as f64 / head_dim as f64;
+            let inverse = 1.0 / f64::from(base).powf(exponent);
+            let (sine, cosine) = (position as f64 * inverse).sin_cos();
+            let (low, high) = (f64::from(*low_slot), f64::from(*high_slot));
+            *low_slot = (low * cosine - high * sine) as f32;
+            *high_slot = (low * sine + high * cosine) as f32;
+        }
+    }
 }
 
 #[test]
@@ -198,10 +440,23 @@ fn one_layer_on_the_gpu() {
         cpu_per_layer
     );
     println!("speedup: {:.2}x", cpu_per_layer / (per_layer * 1e3));
-    assert!(
-        out.iter().all(|value| value.is_finite()),
-        "non-finite output"
+
+    // The timing above reuses one input row at 23 successive cache positions. Run exactly those
+    // positions through the host oracle and compare the last row; `is_finite()` alone cannot tell
+    // a correct layer from a wrong projection.
+    let mut cpu = CpuLayer::new(
+        &file,
+        &bytes,
+        shape,
+        &attn_norm,
+        &ffn_norm,
+        [bq.as_deref(), bk.as_deref(), bv.as_deref()],
     );
+    let mut reference = Vec::new();
+    for position in 0..(3 + rounds) {
+        reference = cpu.step(&x, position);
+    }
+    oracle::assert_abs_close("one layer vs cpu", &out, &reference, LAYER_ABS_TOL);
 }
 
 /// The split arm changes which blocks do the work, not the arithmetic: the same layer, the same 700
@@ -315,10 +570,23 @@ fn the_split_arm_preserves_a_real_layer() {
     println!(
         "{positions} positions on one layer: worst |per-head - split| = {worst:.2e} on values up to {largest:.3}"
     );
-    assert!(
-        split.iter().all(|value| value.is_finite()),
-        "the split arm produced non-finite output"
+    // Both arms are checked against the same host-side layer, so two matching GPU arms cannot hide
+    // a shared mistake in the weights, rope or attention. The f64 oracle pays for 700 steps on the
+    // host, but the KV cache has to be built at every position before the final row means anything.
+    let mut cpu = CpuLayer::new(
+        &file,
+        &bytes,
+        shape,
+        &attn_norm,
+        &ffn_norm,
+        [bq.as_deref(), bk.as_deref(), bv.as_deref()],
     );
+    let mut reference = Vec::new();
+    for position in 0..positions {
+        reference = cpu.step(&x, position);
+    }
+    oracle::assert_abs_close("per-head layer vs cpu", per_head, &reference, LAYER_ABS_TOL);
+    oracle::assert_abs_close("split layer vs cpu", split, &reference, LAYER_ABS_TOL);
     assert!(
         worst < 1e-5 * largest.max(1.0),
         "the split arm moved the layer by {worst:.2e}"
