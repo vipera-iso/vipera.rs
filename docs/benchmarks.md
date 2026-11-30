@@ -6065,3 +6065,68 @@ Median paired ratio **1.05398 = +5.4% slower**, 5/5 pairs slower — decisively 
 The pre-code probe's 10.94% scale share was an optimistic ceiling (constant scales let LLVM fold two
 int→f32 conversions, exceeding the 8.8% measured for the *whole* unpack), and this kernel uses
 16-byte rather than ik's 32-byte loads. No PR. Toolchain `rustc 1.99.1`, commit `9a90365`.
+
+## Where the prefill gap actually is: per-MAC density, not bytes — 2026-11-30
+
+Attribution run, no source change. Box: i5-11300H (4C/8T), governor `powersave`, `taskset -c 0-7`,
+`VIPERA_THREADS=8`, Qwen2.5-1.5B Q4_K_M, binary from `9a90365`, `rustc 1.99.1`, commit `204f7bc`.
+ik_llama.cpp `1180df7`, `llama-bench -p 512 -n 0 -t 8 -r 1 -ngl 0`.
+
+**Work per token, from the GGUF rather than assumed** (`gguf` reader over the same file):
+applied matmul params **1310.3 M**/token → **2.622 GFLOP/token** (`token_embd` 233.4 M is a row
+lookup, `output.weight` 233.4 M is projected only for the final position). Per 128-token chunk: Q4_K 284.7 GFLOP, Q6_K 50.7 GFLOP, total 335.4.
+
+**Phase split, 511-token prompt, `VIPERA_PROFILE_STEP=1`, 3 runs (median chunk = 560 ms):**
+
+| phase | ms/chunk | GFLOP/chunk | GFLOPS | share of time |
+|---|---:|---:|---:|---:|
+| q4_k band | 418 | 284.7 | **681** | 75% |
+| q6_k band | 98 | 50.7 | **517** | 18% |
+| attention | 24 | — | — | 4% |
+| rope/kv_write/elem/proj/rest | 20 | — | — | 4% |
+| chunk | 560 | 335.4 | **599** | |
+
+**Machine ceiling, measured** (`/tmp/peak_dpbusd.c`: 8 independent `vpdpbusd` ymm accumulators on
+constant registers, 40 M×8 per thread, so this is the pure register peak, no loads):
+
+| threads | GFLOPS |
+|---:|---:|
+| 1 | 190 |
+| 4 | 630–683 |
+| 8 | 742–759 |
+
+**Paired A/B in one window** (the box drifts ~15% between windows; both engines lost ~15% against
+the numbers recorded on 2026-11-29, so only the ratio is usable):
+
+| pair | vipera pp512 | ik pp512 | ik/vipera |
+|---|---:|---:|---:|
+| 1 | 188.5 | 220.3 | 1.168 |
+| 2 | 186.4 | 223.8 | 1.200 |
+| 3 | 187.9 | 223.2 | 1.188 |
+
+Median **1.188x**. Whole-engine: vipera **493 GFLOPS**, ik **585 GFLOPS**, peak 742.
+
+**What the gap is made of.** Bytes are idle: one 128-token chunk streams 1110.8 MB (all weights
+once) in 0.56 s = **2.0 GB/s** against a ~40 GB/s read ceiling, so the chunk is pure ALU and batch
+size, prefetch and byte-focused repacks cannot move it. In same-window scale (our chunk at ik's
+speed = 678 ms, q4_k 506, q6_k 119, other 53):
+
+1. **q6_k runs at 57% of peak against q4_k's 76%** → 4.3% of a chunk if it reached q4_k's rate.
+   The Q6_K tiled path is the least efficient kernel in the chunk.
+2. **Non-matmul phases are 8% of the chunk and 0 GFLOP** → ~3.5% if ik's overhead is half of ours.
+3. **The rest, ~11 points, is q4_k instruction density**: the same MACs, ~10% more instructions per
+   MAC. ik's whole engine sits at 79% of peak, so its q4_k is above that; ours is at 76%.
+
+Thread scaling says SMT is already used: our engine is 1.30x faster on 8 threads than on 4
+(8T/4T = 0.761 / 0.768 / 0.772 / 0.778 over four alternating pairs), while the register-only loop
+gains only 1.11x — so nothing is being left by "the second thread is idle".
+
+**What this closes.** The gap is not bandwidth, not batch, not a due-to-SMT scheduling loss, and not
+a phase that can be skipped. Epilogue arithmetic was the cheapest thing to try and it is now
+measured at ~0 three times (H1 −2.5%, W-3 −0.01%, IK-2 slower); this section says why: the kernel
+was already at 76% of a peak that only a register-only loop reaches.
+
+**What survives.** The one structural difference nobody has isolated is the *load* count in the
+band. IK-2 bundled a `qs` 4-row interleave with a fixed-shift scale decode, and its own B5 blamed
+the 45 `vpextrd`; the `qs` sharing half was never measured on its own. That is the next candidate,
+and it needs a no-op probe first (`bench_q4k_schedule_probe`-style) under the usual 3% rule.
