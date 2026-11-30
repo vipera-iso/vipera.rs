@@ -1,40 +1,27 @@
 //! The weight bus pushing its window onto the device.
 //!
+//! Without a device or a model the test prints why it is skipping; `VIPERA_REQUIRE_GPU=1` turns
+//! either missing precondition into a failure.
+//!
 //! ```text
 //! VIPERA_TEST_MODEL=~/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf \
 //!   cargo test -p vipera-backend-gpu --release --test vram_window -- --ignored --nocapture
 //! ```
 
+mod common;
+
 use std::sync::Arc;
 
 use vipera_backend_cpu::bus::{Tier, WeightSource};
-use vipera_backend_gpu::Device;
 use vipera_backend_gpu::pool::VramPool;
-
-fn model_path() -> String {
-    std::env::var("VIPERA_TEST_MODEL").unwrap_or_else(|_| {
-        format!(
-            "{}/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-            std::env::var("HOME").unwrap_or_default()
-        )
-    })
-}
 
 #[test]
 #[ignore = "needs a CUDA device and a model"]
 fn the_bus_moves_its_window_onto_the_device() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
-    };
-    let path = model_path();
-    if !std::path::Path::new(&path).exists() {
-        eprintln!("skipped: no model; set VIPERA_TEST_MODEL");
+    let Some((device, path)) = common::preflight("the_bus_moves_its_window_onto_the_device", true)
+    else {
         return;
-    }
+    };
     // Two layers resident, everything else on disk.
     // SAFETY: this test is the only one in the binary that reads the variable.
     unsafe { std::env::set_var("VIPERA_RAM_LAYERS", "2") };

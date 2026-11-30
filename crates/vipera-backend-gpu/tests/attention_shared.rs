@@ -9,7 +9,11 @@
 //! added for: cache traffic against the per-head arm at the context lengths a long prompt uses.
 //!
 //! Synthetic rows, not a model. This measures the kernel, and a GGUF would put a 4 GB file and a
-//! quantizer in front of the thing being timed; the rows cost the same to read either way.
+//! quantizer in front of the thing being timed; the rows cost the same to read either way. They need
+//! a device only: without one they print why they are skipping, and `VIPERA_REQUIRE_GPU=1` makes
+//! that a failure.
+
+mod common;
 
 use std::time::Instant;
 
@@ -45,12 +49,10 @@ fn rows(count: usize, seed: u32) -> Vec<f32> {
 #[test]
 #[ignore = "needs a CUDA device"]
 fn shared_attention_matches_the_per_head_kernel() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
+    let Some((device, _)) =
+        common::preflight("shared_attention_matches_the_per_head_kernel", false)
+    else {
+        return;
     };
     let shape = shape(512);
     let kv_width = shape.kv_width();
@@ -109,16 +111,13 @@ fn shared_attention_matches_the_per_head_kernel() {
 #[test]
 #[ignore = "needs a CUDA device"]
 fn split_attention_matches_the_per_head_kernel() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
+    let Some((device, _)) = common::preflight("split_attention_matches_the_per_head_kernel", false)
+    else {
+        return;
     };
     let shape = shape(1024);
     let kv_width = shape.kv_width();
-    let chunk = 512;
+    let chunk = 512usize;
     let chunks = shape.max_positions.div_ceil(chunk);
     let q = rows(shape.query_width(), 1);
     let k = rows(shape.max_positions * kv_width, 2);
@@ -171,12 +170,8 @@ fn split_attention_matches_the_per_head_kernel() {
 #[test]
 #[ignore = "needs a CUDA device"]
 fn attention_arms_at_long_context() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
+    let Some((device, _)) = common::preflight("attention_arms_at_long_context", false) else {
+        return;
     };
     // Two shapes: the 14B one, where attention is 40 blocks of work per step, and the 1.5B one this
     // card actually serves, where there are 12 query heads and 2 KV heads.
@@ -203,7 +198,7 @@ fn attention_arms_at_long_context() {
 fn sweep(device: &Device, label: &str, shape: LayerShape) {
     let kv_width = shape.kv_width();
     let scale = 1.0 / (shape.head_dim as f32).sqrt();
-    let chunk = 128;
+    let chunk = 128usize;
     let chunks = shape.max_positions.div_ceil(chunk);
     let dq = device.upload(&rows(shape.query_width(), 1)).unwrap();
     let dk = device
@@ -227,7 +222,7 @@ fn sweep(device: &Device, label: &str, shape: LayerShape) {
         shape.heads, shape.kv_heads, shape.head_dim
     );
     let rounds = 20;
-    for positions in [512, 1024, 2048, 4096] {
+    for positions in [512usize, 1024, 2048, 4096] {
         // Warm every arm so none pays the first-launch cost inside a round.
         for _ in 0..3 {
             device

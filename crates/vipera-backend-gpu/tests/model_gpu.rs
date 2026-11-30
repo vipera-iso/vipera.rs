@@ -1,39 +1,25 @@
 //! The whole model on the device, timed against the CPU's measured pp and tg.
 //!
+//! Without a device or a model the test prints why it is skipping; `VIPERA_REQUIRE_GPU=1` turns
+//! either missing precondition into a failure.
+//!
 //! ```text
 //! VIPERA_TEST_MODEL=~/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf \
 //!   cargo test -p vipera-backend-gpu --release --test model_gpu -- --ignored --nocapture
 //! ```
 
+mod common;
+
 use std::time::Instant;
 
-use vipera_backend_gpu::Device;
 use vipera_backend_gpu::GpuModel;
-
-fn model_path() -> String {
-    std::env::var("VIPERA_TEST_MODEL").unwrap_or_else(|_| {
-        format!(
-            "{}/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-            std::env::var("HOME").unwrap_or_default()
-        )
-    })
-}
 
 #[test]
 #[ignore = "needs a CUDA device and a model"]
 fn the_whole_model_runs_on_the_device() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
-    };
-    let path = model_path();
-    if !std::path::Path::new(&path).exists() {
-        eprintln!("skipped: no model; set VIPERA_TEST_MODEL");
+    let Some((device, path)) = common::preflight("the_whole_model_runs_on_the_device", true) else {
         return;
-    }
+    };
     let start = Instant::now();
     let mut model = GpuModel::load(device, std::path::Path::new(&path)).expect("load");
     println!(

@@ -1,59 +1,50 @@
 //! The first GPU kernel, held to the CPU.
 //!
-//! Ignored by default: these need a CUDA device and a model. They print the reason and pass when
-//! either is missing, the same contract the CPU measurement tests follow.
+//! Ignored by default: these need a CUDA device and a model. Without either they print the reason
+//! and return deliberately; `VIPERA_REQUIRE_GPU=1` makes a missing device or model a failure, the
+//! same contract the CPU measurement tests follow with `VIPERA_REQUIRE_MODEL`.
 //!
 //! ```text
 //! VIPERA_TEST_MODEL=~/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf \
 //!   cargo test -p vipera-backend-gpu --release --test q4k_parity -- --ignored --nocapture
 //! ```
 
+mod common;
+
+use std::path::Path;
 use std::time::Instant;
 
 use vipera_backend_cpu::quant;
 use vipera_backend_gpu::pool::VramPool;
+use vipera_backend_gpu::q4k;
 use vipera_backend_gpu::q8::Q8;
-use vipera_backend_gpu::{Device, q4k};
 use vipera_core::gguf::{GgmlType, GgufFile};
 
-/// Read the first Q4_K tensor of the model and return `(bytes, rows, cols)`.
-fn tensor(path: &str, name: &str) -> Option<(Vec<u8>, usize, usize)> {
-    let bytes = std::fs::read(path).ok()?;
-    let file = GgufFile::parse(&bytes).ok()?;
-    let info = file.tensors.iter().find(|tensor| tensor.name == name)?;
-    if info.ty != GgmlType::Q4K {
-        return None;
-    }
+/// Read the first Q4_K tensor of the model and return `(bytes, rows, cols)`. `preflight` has already
+/// checked the path; an unreadable or malformed model is a failure, not a silent skip.
+fn tensor(path: &Path, name: &str) -> (Vec<u8>, usize, usize) {
+    let bytes = std::fs::read(path).expect("model bytes");
+    let file = GgufFile::parse(&bytes).expect("gguf");
+    let info = file
+        .tensors
+        .iter()
+        .find(|tensor| tensor.name == name)
+        .unwrap_or_else(|| panic!("missing tensor {name} in {}", path.display()));
+    assert_eq!(info.ty, GgmlType::Q4K, "{name} is {:?}", info.ty);
     let start = file.data_offset as usize + info.offset as usize;
-    let len = info.byte_len()? as usize;
-    let cols = *info.dims.first()? as usize;
+    let len = info.byte_len().expect("length") as usize;
+    let cols = *info.dims.first().expect("dims") as usize;
     let rows = len / (cols / q4k::QK_K) / q4k::BLOCK_BYTES;
-    Some((bytes[start..start + len].to_vec(), rows, cols))
-}
-
-fn model_path() -> String {
-    std::env::var("VIPERA_TEST_MODEL").unwrap_or_else(|_| {
-        format!(
-            "{}/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-            std::env::var("HOME").unwrap_or_default()
-        )
-    })
+    (bytes[start..start + len].to_vec(), rows, cols)
 }
 
 #[test]
 #[ignore = "needs a CUDA device and a model"]
 fn q4k_matvec_matches_the_cpu() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
-    };
-    let Some((weights, rows, cols)) = tensor(&model_path(), "blk.0.ffn_gate.weight") else {
-        eprintln!("skipped: no model; set VIPERA_TEST_MODEL");
+    let Some((device, path)) = common::preflight("q4k_matvec_matches_the_cpu", true) else {
         return;
     };
+    let (weights, rows, cols) = tensor(&path, "blk.0.ffn_gate.weight");
     println!("device: {}", device.name().unwrap_or_default());
     println!(
         "tensor: {rows}x{cols} Q4_K, {} MB",
@@ -143,17 +134,12 @@ fn reference_q4k_q8(row: &[u8], x: &Q8, cols: usize) -> f32 {
 #[test]
 #[ignore = "needs a CUDA device and a model"]
 fn q4k_matvec_q8_matches_the_integer_reference() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
-    };
-    let Some((weights, rows, cols)) = tensor(&model_path(), "blk.0.ffn_gate.weight") else {
-        eprintln!("skipped: no model; set VIPERA_TEST_MODEL");
+    let Some((device, path)) =
+        common::preflight("q4k_matvec_q8_matches_the_integer_reference", true)
+    else {
         return;
     };
+    let (weights, rows, cols) = tensor(&path, "blk.0.ffn_gate.weight");
     let x: Vec<f32> = (0..cols)
         .map(|i| ((i as f32 * 0.031).sin() * 0.8) + ((i as f32 * 0.11).cos() * 0.3))
         .collect();
@@ -185,27 +171,16 @@ fn q4k_matvec_q8_matches_the_integer_reference() {
 #[test]
 #[ignore = "needs a CUDA device and a model"]
 fn q6k_matvec_matches_the_cpu() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
-    };
-    let path = model_path();
-    let Ok(bytes) = std::fs::read(&path) else {
-        eprintln!("skipped: no model; set VIPERA_TEST_MODEL");
+    let Some((device, path)) = common::preflight("q6k_matvec_matches_the_cpu", true) else {
         return;
     };
+    let bytes = std::fs::read(&path).expect("model bytes");
     let file = GgufFile::parse(&bytes).expect("gguf");
-    let Some(info) = file
+    let info = file
         .tensors
         .iter()
         .find(|tensor| tensor.name == "blk.0.ffn_down.weight")
-    else {
-        eprintln!("skipped: no ffn_down");
-        return;
-    };
+        .unwrap_or_else(|| panic!("no ffn_down tensor in {}", path.display()));
     assert_eq!(info.ty, GgmlType::Q6K);
     let start = file.data_offset as usize + info.offset as usize;
     let len = info.byte_len().expect("length") as usize;
@@ -249,17 +224,10 @@ fn q6k_matvec_matches_the_cpu() {
 #[test]
 #[ignore = "needs a CUDA device and a model"]
 fn q4k_matvec_q8_throughput() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
-    };
-    let Some((weights, rows, cols)) = tensor(&model_path(), "blk.0.ffn_gate.weight") else {
-        eprintln!("skipped: no model; set VIPERA_TEST_MODEL");
+    let Some((device, path)) = common::preflight("q4k_matvec_q8_throughput", true) else {
         return;
     };
+    let (weights, rows, cols) = tensor(&path, "blk.0.ffn_gate.weight");
     let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.01).cos()).collect();
     let quantized = Q8::quantize(&x);
     let matrix = q4k::Q4kMatrix::upload(&device, &weights, rows, cols).expect("upload");
@@ -286,17 +254,11 @@ fn q4k_matvec_reads_weights_from_the_pool() {
     use vipera_backend_gpu::pool::Format;
     use vipera_core::vram::VramSink;
 
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
-    };
-    let Some((weights, rows, cols)) = tensor(&model_path(), "blk.0.ffn_gate.weight") else {
-        eprintln!("skipped: no model; set VIPERA_TEST_MODEL");
+    let Some((device, path)) = common::preflight("q4k_matvec_reads_weights_from_the_pool", true)
+    else {
         return;
     };
+    let (weights, rows, cols) = tensor(&path, "blk.0.ffn_gate.weight");
     let owned = q4k::Q4kMatrix::upload(&device, &weights, rows, cols).expect("upload");
 
     // The pool slot is exactly what the bus hands over: one layer's bytes, copied once.
@@ -333,17 +295,10 @@ fn q4k_matvec_reads_weights_from_the_pool() {
 #[test]
 #[ignore = "needs a CUDA device and a model"]
 fn q4k_batch_reuses_one_weight_read() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
-    };
-    let Some((weights, rows, cols)) = tensor(&model_path(), "blk.0.ffn_gate.weight") else {
-        eprintln!("skipped: no model; set VIPERA_TEST_MODEL");
+    let Some((device, path)) = common::preflight("q4k_batch_reuses_one_weight_read", true) else {
         return;
     };
+    let (weights, rows, cols) = tensor(&path, "blk.0.ffn_gate.weight");
     let matrix = q4k::Q4kMatrix::upload(&device, &weights, rows, cols).expect("upload");
 
     let batch = 8usize;
@@ -417,17 +372,10 @@ fn q4k_batch_reuses_one_weight_read() {
 #[test]
 #[ignore = "needs a CUDA device and a model"]
 fn q4k_matvec_throughput() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
-    };
-    let Some((weights, rows, cols)) = tensor(&model_path(), "blk.0.ffn_gate.weight") else {
-        eprintln!("skipped: no model; set VIPERA_TEST_MODEL");
+    let Some((device, path)) = common::preflight("q4k_matvec_throughput", true) else {
         return;
     };
+    let (weights, rows, cols) = tensor(&path, "blk.0.ffn_gate.weight");
     let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.01).cos()).collect();
     println!("device: {}", device.name().unwrap_or_default());
 

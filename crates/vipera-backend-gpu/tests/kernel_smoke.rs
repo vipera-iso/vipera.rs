@@ -1,21 +1,22 @@
-//! Small, isolated checks of the elementwise kernels that a layer chains.
+//! Small, isolated checks of the elementwise kernels that a layer chains. They need a device but no
+//! model; without one they print why they are skipping, and `VIPERA_REQUIRE_GPU=1` makes that a
+//! failure.
 //!
 //! ```text
 //! cargo test -p vipera-backend-gpu --release --test kernel_smoke -- --ignored --nocapture
 //! ```
 
-use vipera_backend_gpu::Device;
+mod common;
+
 use vipera_backend_gpu::q8::Q8Device;
 
 #[test]
 #[ignore = "needs a CUDA device"]
 fn norms_quantize_and_projection_follow_the_cpu() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
+    let Some((device, _)) =
+        common::preflight("norms_quantize_and_projection_follow_the_cpu", false)
+    else {
+        return;
     };
     let n = 1536;
     let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.01).sin() * 2.0).collect();
@@ -55,12 +56,8 @@ fn norms_quantize_and_projection_follow_the_cpu() {
 #[test]
 #[ignore = "needs a CUDA device"]
 fn one_synthetic_q6k_block() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
+    let Some((device, _)) = common::preflight("one_synthetic_q6k_block", false) else {
+        return;
     };
     // 256 values, d = 1, every scale = 1, every quant = 0 (so each value is -32).
     let mut block = vec![0u8; vipera_backend_gpu::q6k::BLOCK_BYTES];
@@ -81,14 +78,13 @@ fn one_synthetic_q6k_block() {
 #[test]
 #[ignore = "needs a CUDA device"]
 fn rope_attention_and_swiglu_match_their_definitions() {
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return;
-        }
+    let Some((device, _)) =
+        common::preflight("rope_attention_and_swiglu_match_their_definitions", false)
+    else {
+        return;
     };
-    let (heads, head_dim, position) = (2usize, 8usize, 5usize);
+    // The decode kernel shuffles a whole warp per head, so a head width under 32 is refused (T040).
+    let (heads, head_dim, position) = (2usize, 32usize, 5usize);
     let base = 10_000.0_f32;
     let vector: Vec<f32> = (0..heads * head_dim).map(|i| (i as f32) * 0.05).collect();
 

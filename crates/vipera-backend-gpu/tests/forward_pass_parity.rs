@@ -14,10 +14,10 @@
 //!   cargo test -p vipera-backend-gpu --release --test forward_pass_parity -- --nocapture
 //! ```
 
-use std::path::PathBuf;
+mod common;
 
 use vipera_backend_cpu::CpuBackend;
-use vipera_backend_gpu::{Device, GpuBackend};
+use vipera_backend_gpu::GpuBackend;
 use vipera_runtime::{ForwardContext, ForwardPass};
 
 /// Blocks in the test cache, and the block size the runtime uses by default.
@@ -29,26 +29,6 @@ const TOKENS: [u32; 18] = [
     9707, 11, 1879, 1234, 5678, 91011, 1213, 1415, 374, 279, 9707, 11, 1879, 1234, 5678, 91011,
     1213, 1415,
 ];
-
-fn model_path() -> Option<PathBuf> {
-    let path = std::env::var("VIPERA_TEST_MODEL").map_or_else(
-        |_| {
-            PathBuf::from(format!(
-                "{}/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-                std::env::var("HOME").unwrap_or_default()
-            ))
-        },
-        PathBuf::from,
-    );
-    path.exists().then_some(path)
-}
-
-fn gpu_required() -> bool {
-    matches!(
-        std::env::var("VIPERA_REQUIRE_GPU").as_deref(),
-        Ok("1" | "on" | "true" | "yes")
-    )
-}
 
 /// One forward pass, with the buffer and geometry the runtime would hand a backend.
 #[allow(clippy::too_many_arguments)]
@@ -125,19 +105,11 @@ fn compare(label: &str, gpu: &[f32], cpu: &[f32]) {
 
 #[test]
 fn the_device_backend_matches_the_cpu_across_the_kv_buffer() {
-    let Some(path) = model_path() else {
-        eprintln!("skipped: no model; set VIPERA_TEST_MODEL");
+    let Some((device, path)) = common::preflight(
+        "the_device_backend_matches_the_cpu_across_the_kv_buffer",
+        true,
+    ) else {
         return;
-    };
-    let device = match Device::open(0) {
-        Ok(device) => device,
-        Err(error) => {
-            if gpu_required() {
-                panic!("VIPERA_REQUIRE_GPU is set and the device did not open: {error}");
-            }
-            eprintln!("skipped: {error}");
-            return;
-        }
     };
 
     let mut cpu = CpuBackend::load(&path).expect("the CPU backend loads the same file");
