@@ -530,21 +530,38 @@ impl KvCache {
     /// Drop blocks past `tokens`, keeping the sequence's earlier blocks.
     ///
     /// A ring has no per-position blocks to drop: it keeps its sinks and its ring, and the table
-    /// shrinks to whatever still addresses `tokens` but never below one ring.
+    /// shrinks to whatever still addresses `tokens` but never below one ring. Its tail entries
+    /// alias blocks the kept slots still own, so only blocks no longer named by the table are
+    /// returned to the free list.
     pub fn truncate(&mut self, sequence: u64, tokens: u64) {
         let floor = self
             .config
             .ring
             .map_or(0, |ring| (ring.pinned_slots + ring.rolling_slots) as usize);
         let keep = (self.config.blocks_for(tokens) as usize).max(floor);
-        if let Some(table) = self.tables.get_mut(&sequence) {
-            while table.len() > keep {
-                if let Some(block) = table.pop() {
-                    self.free.push(block);
-                }
-            }
-            if table.is_empty() {
-                self.tables.remove(&sequence);
+        let mut dropped = match self.tables.get_mut(&sequence) {
+            Some(table) if keep < table.len() => table.split_off(keep),
+            _ => return,
+        };
+        if self
+            .tables
+            .get(&sequence)
+            .is_some_and(|table| table.is_empty())
+        {
+            self.tables.remove(&sequence);
+        }
+        // A ring's table repeats blocks, so a dropped entry may still be named by a kept slot (or
+        // by another dropped entry). Freeing it twice would hand one physical block to two users.
+        // Push in descending order so `free.pop()` still hands out the lowest block first.
+        dropped.sort_unstable();
+        dropped.dedup();
+        for block in dropped.into_iter().rev() {
+            if !self
+                .tables
+                .get(&sequence)
+                .is_some_and(|table| table.contains(&block))
+            {
+                self.free.push(block);
             }
         }
     }
@@ -654,6 +671,22 @@ mod tests {
         cache.truncate(1, 0);
         assert_eq!(cache.table(1), None);
         assert_eq!(cache.used_blocks(), 0);
+    }
+
+    #[test]
+    fn truncating_then_reserving_reuses_the_returned_blocks_lowest_first() {
+        let mut cache = cache(4);
+        cache.reserve(1, 16).unwrap();
+        cache.truncate(1, 8);
+        assert_eq!(cache.table(1), Some([0u32, 1].as_slice()));
+        assert_eq!(cache.free_blocks(), 2);
+
+        cache.reserve(2, 8).unwrap();
+        assert_eq!(cache.table(2), Some([2u32, 3].as_slice()));
+        assert_eq!(cache.release(1), 2);
+        assert_eq!(cache.release(2), 2);
+        assert_eq!(cache.free_blocks(), 4);
+        assert_eq!(cache.release(1), 0, "release is idempotent");
     }
 
     #[test]
@@ -918,6 +951,48 @@ mod tests {
         assert_eq!(cache.used_blocks(), blocks);
         assert_eq!(cache.release(1), blocks);
         assert_eq!(cache.free_blocks(), blocks, "aliases must not leak blocks");
+    }
+
+    #[test]
+    fn truncating_a_ring_never_frees_a_block_its_table_still_names() {
+        let mut cache = KvCache::new(KvConfig::ring(64, 4, 256, 32, 4, 1).unwrap()).unwrap();
+        let physical = cache.config().blocks;
+        cache.reserve(1, 256).unwrap();
+        assert_eq!(cache.used_blocks(), physical);
+
+        cache.truncate(1, 8);
+        assert_eq!(
+            cache.free_blocks(),
+            0,
+            "a ring's tail entries alias blocks its kept slots still own"
+        );
+        assert_eq!(cache.release(1), physical);
+        assert_eq!(
+            cache.free_blocks(),
+            physical,
+            "each physical block freed once"
+        );
+        assert_eq!(cache.release(1), 0);
+    }
+
+    #[test]
+    fn a_ring_reserve_after_truncate_keeps_two_sequences_blocks_distinct() {
+        let mut cache = KvCache::new(KvConfig::ring(64, 4, 256, 32, 4, 2).unwrap()).unwrap();
+        let per_sequence = cache.config().blocks / 2;
+        cache.reserve(1, 256).unwrap();
+        cache.truncate(1, 8);
+        assert_eq!(cache.free_blocks(), per_sequence);
+
+        cache.reserve(2, 256).unwrap();
+        let first = cache.table(1).expect("table 1").to_vec();
+        let second = cache.table(2).expect("table 2").to_vec();
+        assert!(
+            first.iter().all(|block| !second.contains(block)),
+            "no live block was handed to the second ring"
+        );
+        assert_eq!(cache.release(1), per_sequence);
+        assert_eq!(cache.release(2), per_sequence);
+        assert_eq!(cache.free_blocks(), cache.config().blocks);
     }
 
     #[test]
