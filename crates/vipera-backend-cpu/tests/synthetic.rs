@@ -161,7 +161,7 @@ fn tiny_synthetic_gguf() -> Vec<u8> {
     let mut written: u64 = 0;
     for (_, _, data) in &tensors {
         out.extend_from_slice(data);
-        while (written + data.len() as u64) % 32 != 0 {
+        while !(written + data.len() as u64).is_multiple_of(32) {
             out.push(0);
             written += 1;
         }
