@@ -650,6 +650,26 @@ mod tests {
     }
 
     #[test]
+    fn q4_0_sizes_exactly_18_bytes_per_32_elements() {
+        // The CPU backend stores one f16 scale and 16 packed nibbles per 32 values; the planner has
+        // to charge the same 18 bytes or a plan would understate the cache it makes the runtime use.
+        assert_eq!(KvCacheType::Q4_0.bytes_per_element(), 18.0 / 32.0);
+        let elements: f64 = 2.0 * 32.0 * 4096.0 * 8.0 * 128.0; // K and V, layers, ctx, heads, dim
+        // The same multiplication and ceil order as `ModelShape::kv_bytes`, with the q4_0 rate
+        // taken from the enum rather than a second literal that could drift from it.
+        let bytes = elements * KvCacheType::Q4_0.bytes_per_element();
+        assert_eq!(
+            shape().kv_bytes(4096, KvCacheType::Q4_0).unwrap(),
+            bytes.ceil() as u64
+        );
+        // One layout the CLI accepts by name, with the same arithmetic in a plan's label.
+        let mut request = request(4096);
+        request.kv_type = KvCacheType::Q4_0;
+        let plan = plan_shape("m", &cpu_only(128 << 30), &shape(), &request).unwrap();
+        assert_eq!(plan.kv_cache_type, "q4_0");
+    }
+
+    #[test]
     fn picks_the_most_layers_that_fit() {
         let profile = machine(4 * 1024 * 1024 * 1024, 64 * 1024 * 1024 * 1024);
         let plan = plan_shape("m", &profile, &shape(), &request(4096)).unwrap();
