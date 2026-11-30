@@ -9472,6 +9472,81 @@ mod tests {
         );
     }
 
+    /// The same four arms at three working sets, so a share that is instruction issue stays put and a
+    /// share that is DRAM traffic shrinks once the rows fit in L2/L3. `rows * stride` is printed so the
+    /// set size is on the line.
+    #[test]
+    #[ignore = "measurement, not a correctness check"]
+    fn bench_q6k_working_set_probe() {
+        use std::sync::atomic::Ordering;
+        if !vnni512_available() {
+            return;
+        }
+        fn timed(
+            data: &[u8],
+            stride: usize,
+            count: usize,
+            xs: &[&QuantizedX; 16],
+            out: &mut [f32],
+            calls: usize,
+        ) -> f64 {
+            let mut best = f64::INFINITY;
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                for _ in 0..calls {
+                    try_q6k_matvec_tiled_range(data, stride, 0, count, xs, out, None);
+                }
+                std::hint::black_box(&out);
+                best = best.min(start.elapsed().as_secs_f64() / calls as f64);
+            }
+            best
+        }
+        let (cols, copies) = (1536usize, 8usize);
+        let blocks = cols / 256;
+        let stride = blocks * 210;
+        for (rows, calls) in [(256usize, 64usize), (1024, 16), (8960, 2)] {
+            let mut rng = Rng(0x0dd6_ba11_0000_0005);
+            let row = q6k_row(&mut rng, blocks);
+            let data: Vec<u8> = (0..rows).flat_map(|_| row.clone()).collect();
+            let count = rows;
+            let source: Vec<Vec<f32>> = (0..16)
+                .map(|_| (0..cols).map(|_| rng.unit()).collect())
+                .collect();
+            let xs_vec: Vec<QuantizedX> = source.iter().map(|x| QuantizedX::new(x)).collect();
+            let xs: [&QuantizedX; 16] = std::array::from_fn(|e| &xs_vec[e]);
+            let mut out = vec![0.0_f32; 16 * count];
+            let arm = |out: &mut [f32]| -> f64 { timed(&data, stride, count, &xs, out, calls) };
+            NO_WEIGHT_PROBE.store(false, Ordering::Relaxed);
+            NO_UNPACK_PROBE.store(false, Ordering::Relaxed);
+            NO_EPI_PROBE.store(false, Ordering::Relaxed);
+            let real = arm(&mut out);
+            NO_UNPACK_PROBE.store(true, Ordering::Relaxed);
+            let no_unpack = arm(&mut out);
+            NO_UNPACK_PROBE.store(false, Ordering::Relaxed);
+            NO_EPI_PROBE.store(true, Ordering::Relaxed);
+            let no_epi = arm(&mut out);
+            NO_EPI_PROBE.store(false, Ordering::Relaxed);
+            NO_WEIGHT_PROBE.store(true, Ordering::Relaxed);
+            let no_weight = arm(&mut out);
+            NO_UNPACK_PROBE.store(true, Ordering::Relaxed);
+            NO_EPI_PROBE.store(true, Ordering::Relaxed);
+            let all = arm(&mut out);
+            NO_WEIGHT_PROBE.store(false, Ordering::Relaxed);
+            NO_UNPACK_PROBE.store(false, Ordering::Relaxed);
+            NO_EPI_PROBE.store(false, Ordering::Relaxed);
+            let mb = (rows * stride) as f64 / 1e6;
+            println!(
+                "q6k set {mb:>6.2} MB: real {:>7.3} ms | unpack {:>5.1}% | epi {:>5.1}% | \
+                 weight {:>5.1}% | all {:>5.1}%",
+                real * 1e3,
+                (1.0 - no_unpack / real) * 100.0,
+                (1.0 - no_epi / real) * 100.0,
+                (1.0 - no_weight / real) * 100.0,
+                (1.0 - all / real) * 100.0,
+            );
+        }
+    }
+
     /// The third share of the Q6_K tiled band: the same kernel with the per-`dpbusd` scalar weight
     /// load and broadcast replaced by a constant. Together with the unpack and epilogue probes this
     /// splits the band into walk+dot, unpack, epilogue and these two instructions per `dpbusd`.
