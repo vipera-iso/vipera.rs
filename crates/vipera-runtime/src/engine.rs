@@ -1129,8 +1129,11 @@ impl<F: ForwardPass> Engine<F> {
         for token in &emit {
             sequence.push_generated(*token);
         }
-        // The KV holds every verified position; only the rejected suffix is abandoned.
+        // The KV was reserved for the whole range, including the draft suffix the target rejected.
+        // Roll it back to the positions the model kept, exactly as `set_processed` does; `truncate`
+        // holds a ring's floor so an aliased tail entry is never freed out from under a live slot.
         sequence.set_processed(processed + 1 + accepted);
+        kv.truncate(id, (processed + 1 + accepted) as u64);
         turn.generated.extend(emit.iter().copied());
         for token in &emit {
             report.tokens.push(StepToken {
@@ -2065,6 +2068,184 @@ mod tests {
             generation.processed_tokens, 19,
             "16 prompt tokens plus the 3 verified positions, accepted and rejected alike"
         );
+    }
+
+    /// What the deterministic model gave the sampler on its most recent call, and the width of each
+    /// range verify pass. The two engines below share neither, so they can be compared directly.
+    #[derive(Default)]
+    struct RejectRecorder {
+        logits: Vec<f32>,
+        ranges: Vec<usize>,
+    }
+
+    /// A greedy model with one fixed pick. `logits_range` proposes the same pick at every position,
+    /// so a draft of anything else is rejected at once and the pick is emitted instead. Both paths
+    /// therefore generate identical tokens, and the logits behind each draw are the same bits.
+    struct RejectPickForward {
+        pick: u32,
+        recorder: Rc<RefCell<RejectRecorder>>,
+    }
+
+    impl RejectPickForward {
+        fn logits_vec(&self) -> Vec<f32> {
+            let mut logits = vec![0.0f32; 32];
+            logits[self.pick as usize] = 10.0;
+            logits
+        }
+    }
+
+    impl ForwardPass for RejectPickForward {
+        fn logits(&mut self, _context: &mut ForwardContext<'_>) -> Result<Vec<f32>, ViperaError> {
+            let logits = self.logits_vec();
+            self.recorder.borrow_mut().logits = logits.clone();
+            Ok(logits)
+        }
+
+        fn logits_range(
+            &mut self,
+            context: &mut ForwardContext<'_>,
+        ) -> Result<Vec<Vec<f32>>, ViperaError> {
+            let answers: Vec<Vec<f32>> = (0..context.new_tokens.len())
+                .map(|_| self.logits_vec())
+                .collect();
+            let mut recorder = self.recorder.borrow_mut();
+            recorder.ranges.push(answers.len());
+            if let Some(first) = answers.first() {
+                recorder.logits = first.clone();
+            }
+            drop(recorder);
+            Ok(answers)
+        }
+    }
+
+    fn reject_engine(
+        kv: KvCache,
+        pick: u32,
+        speculative: bool,
+    ) -> (Engine<RejectPickForward>, Rc<RefCell<RejectRecorder>>) {
+        let recorder = Rc::new(RefCell::new(RejectRecorder::default()));
+        let forward = RejectPickForward {
+            pick,
+            recorder: Rc::clone(&recorder),
+        };
+        let mut config = greedy();
+        config.speculative = speculative;
+        (Engine::new(kv, forward, config), recorder)
+    }
+
+    #[test]
+    fn a_rejected_draft_rolls_the_paged_kv_back_to_the_accepted_prefix() {
+        let (mut spec, spec_rec) = reject_engine(
+            KvCache::new(KvConfig::new(8, 4, 64).unwrap()).unwrap(),
+            1,
+            true,
+        );
+        let (mut plain, plain_rec) = reject_engine(
+            KvCache::new(KvConfig::new(8, 4, 64).unwrap()).unwrap(),
+            1,
+            false,
+        );
+        // Five copies of [1,2,3]: after the first draw the trailing 1 repeats an earlier 4-gram,
+        // so the draft is [2,3]. The fixed pick 1 rejects it at once and is emitted instead.
+        let prompt: Vec<u32> = (0..15).map(|index| (index % 3) + 1).collect();
+        let spec_id = spec.admit(&prompt, 4).unwrap();
+        let plain_id = plain.admit(&prompt, 4).unwrap();
+        spec.enqueue(spec_id).unwrap();
+        plain.enqueue(plain_id).unwrap();
+        spec.step().unwrap(); // one prefill chunk, then the first draw
+        plain.step().unwrap();
+        spec.step().unwrap(); // verify: one trailing token plus the two drafted ones
+        plain.step().unwrap(); // one plain decode
+
+        assert_eq!(
+            spec_rec.borrow().ranges,
+            vec![3usize],
+            "a two-token draft really was verified"
+        );
+        assert!(
+            plain_rec.borrow().ranges.is_empty(),
+            "the plain path never verifies a range"
+        );
+        assert_eq!(
+            spec.sequence(spec_id).unwrap().tokens(),
+            plain.sequence(plain_id).unwrap().tokens(),
+            "the rejected draft must not change the token stream"
+        );
+        assert_eq!(
+            spec.sequence(spec_id).unwrap().processed(),
+            plain.sequence(plain_id).unwrap().processed()
+        );
+        assert_eq!(
+            spec.kv().table(spec_id),
+            plain.kv().table(plain_id),
+            "the KV must hold the accepted prefix, not the rejected draft rows"
+        );
+        assert_eq!(
+            spec.kv().table(spec_id).map_or(0, |table| table.len()),
+            4,
+            "17 retained tokens cover four 4-token blocks; the draft's fifth block was returned"
+        );
+        assert_eq!(spec.kv().free_blocks(), plain.kv().free_blocks());
+        assert_eq!(
+            spec_rec.borrow().logits,
+            plain_rec.borrow().logits,
+            "the draw after the verify used the same logits bits as plain decode"
+        );
+    }
+
+    #[test]
+    fn a_rejected_draft_rolls_a_full_ring_back_without_freeing_aliased_blocks() {
+        let config = KvConfig::ring(8, 4, 256, 8, 4, 1).unwrap();
+        let ring = config.ring.unwrap();
+        let floor = (ring.pinned_slots + ring.rolling_slots) as usize;
+        let (mut spec, spec_rec) = reject_engine(KvCache::new(config).unwrap(), 1, true);
+        let (mut plain, _) = reject_engine(
+            KvCache::new(KvConfig::ring(8, 4, 256, 8, 4, 1).unwrap()).unwrap(),
+            1,
+            false,
+        );
+        // 49 copies of [1,2,3]: two prefill chunks leave processed at 147, then the first draw
+        // continues the cycle and opens the same two-token draft as the paged test. At 147 tokens
+        // the prompt fits the ring's 37 physical blocks exactly at admission; the verify reserves
+        // 150 tokens (38 table entries) and the accepted prefix needs only 37, so truncate has a
+        // ring-alias entry to drop while the cache itself stays full.
+        let prompt: Vec<u32> = (0..147).map(|index| (index % 3) + 1).collect();
+        let spec_id = spec.admit(&prompt, 4).unwrap();
+        let plain_id = plain.admit(&prompt, 4).unwrap();
+        spec.enqueue(spec_id).unwrap();
+        plain.enqueue(plain_id).unwrap();
+        for _ in 0..2 {
+            spec.step().unwrap(); // two prefill chunks
+            plain.step().unwrap();
+        }
+        spec.step().unwrap(); // verify with the draft rejected
+        plain.step().unwrap();
+
+        assert_eq!(
+            spec_rec.borrow().ranges,
+            vec![3usize],
+            "a two-token draft really was verified"
+        );
+        assert_eq!(
+            spec.sequence(spec_id).unwrap().tokens(),
+            plain.sequence(plain_id).unwrap().tokens()
+        );
+        assert_eq!(
+            spec.kv().table(spec_id).map_or(0, |table| table.len()),
+            37,
+            "the ring table must shrink from the draft's 38 entries back to the 37-block floor"
+        );
+        assert!(
+            spec.kv().table(spec_id).map_or(0, |table| table.len()) >= floor,
+            "truncate must not shrink below the ring floor of {floor}"
+        );
+        assert_eq!(spec.kv().table(spec_id), plain.kv().table(plain_id));
+        assert_eq!(
+            spec.kv().free_blocks(),
+            0,
+            "the dropped tail entry is an alias a kept slot still owns"
+        );
+        assert_eq!(spec.kv().used_blocks(), floor as u64);
     }
 
     #[test]
