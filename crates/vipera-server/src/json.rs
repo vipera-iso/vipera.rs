@@ -142,6 +142,44 @@ pub fn quote(value: &str) -> String {
     out
 }
 
+/// Compact JSON text for an already-parsed value, so a tool call's `arguments` can be handed back
+/// to an OpenAI client as a JSON-encoded string. Parsed numbers are always finite; a value made by
+/// hand that is not becomes `null` rather than invalid JSON.
+pub fn stringify(value: &Json) -> String {
+    match value {
+        Json::Null => "null".to_owned(),
+        Json::Bool(true) => "true".to_owned(),
+        Json::Bool(false) => "false".to_owned(),
+        Json::Number(number) if number.is_finite() => format!("{number}"),
+        Json::Number(_) => "null".to_owned(),
+        Json::String(text) => quote(text),
+        Json::Array(items) => {
+            let mut out = String::from("[");
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&stringify(item));
+            }
+            out.push(']');
+            out
+        }
+        Json::Object(entries) => {
+            let mut out = String::from("{");
+            for (index, (key, value)) in entries.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&quote(key));
+                out.push(':');
+                out.push_str(&stringify(value));
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+
 struct Parser<'a> {
     text: &'a str,
     bytes: &'a [u8],
@@ -421,6 +459,37 @@ mod tests {
             messages[1].get("content").and_then(Json::as_str),
             Some("Hi")
         );
+    }
+
+    #[test]
+    fn reads_an_openai_tools_definition() {
+        let body = r#"{"model":"qwen2","messages":[{"role":"user","content":"weather?"}],
+            "tools":[{"type":"function","function":{"name":"get_weather",
+            "description":"Look up the weather","parameters":{"type":"object",
+            "properties":{"city":{"type":"string"}},"required":["city"]}}}],
+            "tool_choice":{"type":"function","function":{"name":"get_weather"}}}"#;
+        let request = Json::parse(body).expect("valid");
+        let tools = request
+            .get("tools")
+            .and_then(Json::as_array)
+            .expect("tools");
+        let parameters = tools[0]
+            .get("function")
+            .and_then(|function| function.get("parameters"))
+            .expect("parameters");
+        let encoded = stringify(parameters);
+        let round_trip = Json::parse(&encoded).expect("arguments stay valid JSON");
+        assert_eq!(
+            parameters, &round_trip,
+            "a tool schema survives the round trip"
+        );
+        assert!(encoded.starts_with('{') && encoded.ends_with('}'));
+    }
+
+    #[test]
+    fn writes_a_non_finite_number_as_null() {
+        assert_eq!(stringify(&Json::Number(f64::NAN)), "null");
+        assert_eq!(stringify(&Json::Number(f64::INFINITY)), "null");
     }
 
     #[test]

@@ -27,6 +27,8 @@ pub enum Role {
     User,
     /// A previous model reply, kept for context.
     Assistant,
+    /// The result of a tool call the model asked for, fed back for the next turn.
+    Tool,
 }
 
 impl Role {
@@ -36,6 +38,7 @@ impl Role {
             Self::System => "system",
             Self::User => "user",
             Self::Assistant => "assistant",
+            Self::Tool => "tool",
         }
     }
 
@@ -45,8 +48,9 @@ impl Role {
             "system" => Ok(Self::System),
             "user" => Ok(Self::User),
             "assistant" => Ok(Self::Assistant),
+            "tool" => Ok(Self::Tool),
             other => Err(ViperaError::invalid_argument(format!(
-                "unknown role \"{other}\"; use system, user, or assistant"
+                "unknown role \"{other}\"; use system, user, assistant, or tool"
             ))),
         }
     }
@@ -83,6 +87,11 @@ impl ChatMessage {
     /// Build an assistant message.
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::new(Role::Assistant, content)
+    }
+
+    /// Build a tool-result message.
+    pub fn tool(content: impl Into<String>) -> Self {
+        Self::new(Role::Tool, content)
     }
 }
 
@@ -186,7 +195,7 @@ fn validate(family: TemplateFamily, messages: &[ChatMessage]) -> Result<(), Vipe
         }
         Some(first) if first.role != Role::User => {
             return Err(ViperaError::invalid_argument(
-                "a chat request must start with a user message, not with a model reply",
+                "a chat request must start with a user message, not with a model reply or tool result",
             ));
         }
         Some(_) => {}
@@ -203,6 +212,15 @@ fn validate(family: TemplateFamily, messages: &[ChatMessage]) -> Result<(), Vipe
     if family == TemplateFamily::Mistral && messages.iter().any(|m| m.role == Role::System) {
         return Err(ViperaError::invalid_argument(
             "the mistral template has no system slot; merge the instructions into the user message",
+        ));
+    }
+    // Only the role-header families have a slot a tool result can occupy. `[INST]` templates
+    // have no header to put `tool` in, so say so instead of dropping the result from the prompt.
+    if matches!(family, TemplateFamily::Llama2 | TemplateFamily::Mistral)
+        && messages.iter().any(|m| m.role == Role::Tool)
+    {
+        return Err(ViperaError::unsupported(
+            "this template family has no tool-role slot; use a role-header template (chatml or llama3)",
         ));
     }
     Ok(())
@@ -280,7 +298,8 @@ fn render_llama2(messages: &[ChatMessage], add_generation_prompt: bool) -> Strin
                 out.push_str(" </s>");
                 previous_was_assistant = true;
             }
-            Role::System => {}
+            // `validate` rejects tool results for this family before rendering.
+            Role::System | Role::Tool => {}
         }
     }
     out
@@ -302,7 +321,8 @@ fn render_mistral(messages: &[ChatMessage], add_generation_prompt: bool) -> Stri
                 out.push_str(&message.content);
                 out.push_str("</s>");
             }
-            Role::System => {}
+            // `validate` rejects tool results for this family before rendering.
+            Role::System | Role::Tool => {}
         }
     }
     out
@@ -433,9 +453,42 @@ mod tests {
 
     #[test]
     fn roles_parse_and_round_trip() {
-        for role in [Role::System, Role::User, Role::Assistant] {
+        for role in [Role::System, Role::User, Role::Assistant, Role::Tool] {
             assert_eq!(Role::parse(role.as_str()).unwrap(), role);
         }
-        assert!(Role::parse("tool").is_err());
+        assert!(Role::parse("function").is_err());
+    }
+
+    #[test]
+    fn tool_results_render_in_the_role_header_families() {
+        let messages = [
+            ChatMessage::user("weather?"),
+            ChatMessage::assistant("calling"),
+            ChatMessage::tool(r#"{"temperature":22}"#),
+        ];
+        assert_eq!(
+            render(CHATML, &messages, true).unwrap(),
+            "<|im_start|>user\nweather?<|im_end|>\n\
+             <|im_start|>assistant\ncalling<|im_end|>\n\
+             <|im_start|>tool\n{\"temperature\":22}<|im_end|>\n\
+             <|im_start|>assistant\n"
+        );
+        assert_eq!(
+            render(LLAMA3, &messages, true).unwrap(),
+            "<|start_header_id|>user<|end_header_id|>\n\nweather?<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\ncalling<|eot_id|>\
+             <|start_header_id|>tool<|end_header_id|>\n\n{\"temperature\":22}<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+    }
+
+    #[test]
+    fn role_headerless_families_reject_tool_results_with_a_reason() {
+        let messages = [ChatMessage::user("hi"), ChatMessage::tool("result")];
+        for template in [LLAMA2, MISTRAL] {
+            let error = render(template, &messages, true).unwrap_err();
+            assert!(error.to_string().contains("no tool-role slot"), "{error}");
+        }
+        assert!(render(CHATML, &[ChatMessage::tool("first")], true).is_err());
     }
 }

@@ -13,8 +13,24 @@ use vipera_tokenizer::{ChatMessage, Tokenizer};
 use crate::http::{
     CORS_HEADERS, Request, Transport, now_seconds, request_id, respond, respond_error, sse,
 };
-use crate::json::{Json, quote};
+use crate::json::{Json, quote, stringify};
 use crate::serve::{EVENT_QUEUE_CAPACITY, Event, MAX_CHOICES, MAX_STOP_SEQUENCES, Served};
+
+/// Delimiters a model uses to mark a tool call in generated text. Only the text between a complete
+/// pair is treated as a call; an unclosed tag is held back from the content stream until it closes.
+const TOOL_CALL_OPEN: &str = "<|tool_call|>";
+const TOOL_CALL_CLOSE: &str = "<|/tool_call|>";
+const MAX_TOOLS: usize = 64;
+const MAX_TOOL_NAME_LEN: usize = 64;
+
+/// One parsed tool call in OpenAI's response shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolCall {
+    id: String,
+    name: String,
+    /// JSON-encoded object, as a string: OpenAI's `function.arguments`.
+    arguments: String,
+}
 
 pub(crate) fn chat(
     served: &Served,
@@ -50,6 +66,13 @@ pub(crate) fn chat(
 
     let messages = match messages_of(&parsed) {
         Ok(messages) => messages,
+        Err(message) => {
+            respond_error(stream, 400, "invalid_request", &message)?;
+            return Ok(400);
+        }
+    };
+    let with_tools = match tools_of(&parsed) {
+        Ok(enabled) => enabled,
         Err(message) => {
             respond_error(stream, 400, "invalid_request", &message)?;
             return Ok(400);
@@ -144,7 +167,8 @@ pub(crate) fn chat(
         )?;
         return Ok(400);
     }
-    let id = format!("chatcmpl-{}", request_id());
+    let call_prefix = request_id();
+    let id = format!("chatcmpl-{call_prefix}");
     let created = now_seconds();
     let n = match choices_of(&parsed) {
         Ok(n) => n,
@@ -190,6 +214,7 @@ pub(crate) fn chat(
         )?;
         let mut seen: Vec<u32> = Vec::new();
         let mut shown = String::new();
+        let mut emitted_calls = 0usize;
         let mut first = true;
         let mut disconnected = false;
         let mut stopped = false;
@@ -212,25 +237,41 @@ pub(crate) fn chat(
                 }
             };
             seen.push(token);
-            let Ok(text) = served.tokenizer.decode(&seen) else {
+            let Ok(decoded) = served.tokenizer.decode(&seen) else {
                 continue;
             };
-            if !text.starts_with(shown.as_str()) {
+            let (visible, calls) = match tool_view(&decoded, with_tools, &call_prefix) {
+                Ok(view) => view,
+                Err(message) => {
+                    failure = Some(message);
+                    break;
+                }
+            };
+            if !visible.starts_with(shown.as_str()) {
                 continue;
             }
             // A stop sequence may arrive across token boundaries, so search the text decoded so far
             // and emit only what precedes it. The held-back tail is what keeps a stop from leaking
-            // out one token at a time.
-            let stop_at = stops.iter().filter_map(|stop| text.find(stop)).min();
+            // out one token at a time. The same tail rule holds a partial tool-call tag back from
+            // the content stream until it is known to be a tag rather than ordinary text.
+            let safe_end = if with_tools {
+                hold_tool_tag_prefix(&visible)
+            } else {
+                visible.len()
+            };
+            let stop_at = stops
+                .iter()
+                .filter_map(|stop| visible[..safe_end].find(stop))
+                .min();
             let cut = match stop_at {
                 Some(at) => {
                     stopped = true;
                     at
                 }
-                None => emit_boundary(&text, shown.len(), &stops, false),
+                None => emit_boundary(&visible[..safe_end], shown.len(), &stops, false),
             };
             if cut > shown.len() {
-                let delta = &text[shown.len()..cut];
+                let delta = &visible[shown.len()..cut];
                 let entry = logprob
                     .map(|logprob| stream_logprob_json(&served.tokenizer, delta, logprob, &top));
                 let frame = chunk(
@@ -257,6 +298,20 @@ pub(crate) fn chat(
                     metrics.tokens_generated(1);
                 }
             }
+            if calls.len() > emitted_calls {
+                let frame = tool_delta_chunk(
+                    &id,
+                    created,
+                    &served.model,
+                    emitted_calls,
+                    &calls[emitted_calls..],
+                );
+                if sse(stream, &frame).is_err() {
+                    disconnected = true;
+                    break;
+                }
+                emitted_calls = calls.len();
+            }
             if stopped {
                 break;
             }
@@ -274,7 +329,7 @@ pub(crate) fn chat(
             let _ = stream.flush();
             return Ok(200);
         }
-        if let Some(message) = failure {
+        if let Some(message) = failure.take() {
             let _ = sse(stream, &format!(r#"{{"error":{}}}"#, quote(&message)));
             let _ = sse(stream, "[DONE]");
             let _ = stream.flush();
@@ -302,24 +357,51 @@ pub(crate) fn chat(
             let _ = stream.flush();
             return Ok(200);
         };
-        // Anything held back because it was not a complete string yet.
-        if let Ok(text) = served.tokenizer.decode(&finished.tokens)
-            && text.starts_with(shown.as_str())
-            && text.len() > shown.len()
-        {
-            let _ = sse(
-                stream,
-                &chunk(
-                    &id,
-                    created,
-                    &served.model,
-                    Some(&text[shown.len()..]),
-                    None,
-                    None,
-                ),
-            );
+        // Anything held back because it was not a complete string yet: a partial stop or tool tag.
+        if let Ok(decoded) = served.tokenizer.decode(&finished.tokens) {
+            match tool_view(&decoded, with_tools, &call_prefix) {
+                Ok((visible, calls)) => {
+                    if visible.starts_with(shown.as_str()) && visible.len() > shown.len() {
+                        let _ = sse(
+                            stream,
+                            &chunk(
+                                &id,
+                                created,
+                                &served.model,
+                                Some(&visible[shown.len()..]),
+                                None,
+                                None,
+                            ),
+                        );
+                    }
+                    if calls.len() > emitted_calls {
+                        let _ = sse(
+                            stream,
+                            &tool_delta_chunk(
+                                &id,
+                                created,
+                                &served.model,
+                                emitted_calls,
+                                &calls[emitted_calls..],
+                            ),
+                        );
+                        emitted_calls = calls.len();
+                    }
+                }
+                Err(message) => failure = Some(message),
+            }
         }
-        let reason = finish_reason(&finished.finish);
+        if let Some(message) = failure.take() {
+            let _ = sse(stream, &format!(r#"{{"error":{}}}"#, quote(&message)));
+            let _ = sse(stream, "[DONE]");
+            let _ = stream.flush();
+            return Ok(200);
+        }
+        let reason = if emitted_calls > 0 {
+            "tool_calls"
+        } else {
+            finish_reason(&finished.finish)
+        };
         let final_frame = chunk(&id, created, &served.model, None, Some(reason), None);
         let _ = sse(stream, &final_frame);
         if include_usage {
@@ -379,12 +461,22 @@ pub(crate) fn chat(
                 return Ok(200);
             }
         };
-        let text = served
+        let decoded = served
             .tokenizer
             .decode(&generation.tokens)
             .unwrap_or_default();
-        let (text, stopped) = without_stop(&text, &stops);
-        if json_mode && !is_json_object(text) {
+        let (visible, calls) = match tool_view(&decoded, with_tools, &call_prefix) {
+            Ok(view) => view,
+            Err(message) => {
+                for (sequence, _) in turns.drain(..) {
+                    release_sequence(served, sequence);
+                }
+                respond_error(stream, 422, "invalid_tool_call", &message)?;
+                return Ok(422);
+            }
+        };
+        let (text, stopped) = without_stop(&visible, &stops);
+        if json_mode && calls.is_empty() && !is_json_object(text) {
             for (sequence, _) in turns.drain(..) {
                 release_sequence(served, sequence);
             }
@@ -396,7 +488,9 @@ pub(crate) fn chat(
             )?;
             return Ok(422);
         }
-        let reason = if stopped {
+        let reason = if !calls.is_empty() {
+            "tool_calls"
+        } else if stopped {
             "stop"
         } else {
             finish_reason(&generation.finish)
@@ -413,13 +507,13 @@ pub(crate) fn chat(
         } else {
             "null".to_owned()
         };
+        let message = assistant_message(text, &calls);
         if !choices.is_empty() {
             choices.push(',');
         }
         choices.push_str(&format!(
-            r#"{{"index":{},"message":{{"role":"assistant","content":{}}},"logprobs":{choice_logprobs},"finish_reason":{}}}"#,
+            r#"{{"index":{},"message":{message},"logprobs":{choice_logprobs},"finish_reason":{}}}"#,
             index,
-            quote(text),
             quote(reason)
         ));
         index += 1;
@@ -878,16 +972,228 @@ fn messages_of(request: &Json) -> Result<Vec<ChatMessage>, String> {
                 }
                 joined
             }
+            // OpenAI clients send `content: null` on an assistant turn that only carries calls.
+            Some(Json::Null) if role == "assistant" && item.get("tool_calls").is_some() => {
+                String::new()
+            }
             _ => return Err("every message needs string content".to_owned()),
         };
         messages.push(match role {
             "system" => ChatMessage::system(content),
             "user" => ChatMessage::user(content),
             "assistant" => ChatMessage::assistant(content),
+            "tool" => ChatMessage::tool(content),
             other => return Err(format!("unsupported role {other:?}")),
         });
     }
     Ok(messages)
+}
+
+/// Whether the request supplies tools, after validating the OpenAI-shaped definitions and
+/// `tool_choice`. A choice that names a tool must name a declared one; the parsed choice is a
+/// request hint, not a constraint on decoding (grammar-constrained output is a separate task).
+fn tools_of(request: &Json) -> Result<bool, String> {
+    let Some(value) = request.get("tools") else {
+        if request.get("tool_choice").is_some() {
+            return Err("tool_choice needs tools".to_owned());
+        }
+        return Ok(false);
+    };
+    let Json::Array(items) = value else {
+        return Err("tools must be an array".to_owned());
+    };
+    if items.len() > MAX_TOOLS {
+        return Err(format!("tools accepts at most {MAX_TOOLS} entries"));
+    }
+    let mut names: Vec<&str> = Vec::with_capacity(items.len());
+    for item in items {
+        let kind = item
+            .get("type")
+            .and_then(Json::as_str)
+            .ok_or_else(|| "each tool needs a type".to_owned())?;
+        if kind != "function" {
+            return Err(format!("tool type {kind:?} is not supported"));
+        }
+        let function = item
+            .get("function")
+            .ok_or_else(|| "each tool needs a function definition".to_owned())?;
+        let name = function
+            .get("name")
+            .and_then(Json::as_str)
+            .filter(|name| !name.is_empty() && name.len() <= MAX_TOOL_NAME_LEN)
+            .ok_or_else(|| {
+                format!("tool function needs a non-empty name of at most {MAX_TOOL_NAME_LEN} bytes")
+            })?;
+        if let Some(parameters) = function.get("parameters")
+            && !matches!(parameters, Json::Object(_))
+        {
+            return Err("tool parameters must be a JSON schema object".to_owned());
+        }
+        if names.contains(&name) {
+            return Err(format!("tool {name:?} is declared twice"));
+        }
+        names.push(name);
+    }
+    if let Some(choice) = request.get("tool_choice") {
+        match choice {
+            Json::String(name) if matches!(name.as_str(), "auto" | "none" | "required") => {}
+            Json::Object(_) => {
+                let kind = choice
+                    .get("type")
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| "tool_choice needs a type".to_owned())?;
+                if kind != "function" {
+                    return Err(format!("tool_choice type {kind:?} is not supported"));
+                }
+                let name = choice
+                    .get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| "a named tool_choice needs a function name".to_owned())?;
+                if !names.contains(&name) {
+                    return Err(format!("tool_choice names undeclared tool {name:?}"));
+                }
+            }
+            _ => {
+                return Err(
+                    "tool_choice must be auto, none, required, or a function object".to_owned(),
+                );
+            }
+        }
+    }
+    Ok(!items.is_empty())
+}
+
+/// Text outside closed tool-call tags, plus the calls complete enough to emit. An unclosed tag is
+/// held back from content instead of being shown token by token or guessed at before it closes.
+fn tool_view(
+    text: &str,
+    enabled: bool,
+    call_prefix: &str,
+) -> Result<(String, Vec<ToolCall>), String> {
+    if !enabled {
+        return Ok((text.to_owned(), Vec::new()));
+    }
+    let mut visible = String::with_capacity(text.len());
+    let mut calls = Vec::new();
+    let mut rest = text;
+    loop {
+        let Some(start) = rest.find(TOOL_CALL_OPEN) else {
+            visible.push_str(rest);
+            return Ok((visible, calls));
+        };
+        visible.push_str(&rest[..start]);
+        let after_open = &rest[start + TOOL_CALL_OPEN.len()..];
+        let Some(end) = after_open.find(TOOL_CALL_CLOSE) else {
+            return Ok((visible, calls));
+        };
+        calls.push(parse_tool_call(
+            &after_open[..end],
+            call_prefix,
+            calls.len(),
+        )?);
+        rest = &after_open[end + TOOL_CALL_CLOSE.len()..];
+    }
+}
+
+/// Byte offset before a tool-call tag that has started arriving but is not complete yet.
+fn hold_tool_tag_prefix(text: &str) -> usize {
+    for length in (1..TOOL_CALL_OPEN.len()).rev() {
+        if text.len() < length {
+            continue;
+        }
+        let at = text.len() - length;
+        if text.is_char_boundary(at) && TOOL_CALL_OPEN.starts_with(&text[at..]) {
+            return at;
+        }
+    }
+    text.len()
+}
+
+fn parse_tool_call(inner: &str, call_prefix: &str, index: usize) -> Result<ToolCall, String> {
+    let value = Json::parse(inner.trim())
+        .map_err(|error| format!("tool call is not valid JSON: {error}"))?;
+    let name = value
+        .get("name")
+        .and_then(Json::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "a tool call needs a non-empty function name".to_owned())?;
+    let arguments = value
+        .get("arguments")
+        .ok_or_else(|| "a tool call needs arguments".to_owned())?;
+    let arguments = match arguments {
+        Json::Object(_) => stringify(arguments),
+        Json::String(text) => {
+            let parsed = Json::parse(text)
+                .map_err(|error| format!("tool arguments are not valid JSON: {error}"))?;
+            if !matches!(parsed, Json::Object(_)) {
+                return Err("tool arguments must be a JSON object".to_owned());
+            }
+            text.clone()
+        }
+        _ => return Err("tool arguments must be a JSON object".to_owned()),
+    };
+    Ok(ToolCall {
+        id: format!("call_{call_prefix}_{index}"),
+        name: name.to_owned(),
+        arguments,
+    })
+}
+
+fn tool_calls_json(calls: &[ToolCall]) -> String {
+    let mut entries = String::new();
+    for call in calls {
+        if !entries.is_empty() {
+            entries.push(',');
+        }
+        entries.push_str(&format!(
+            r#"{{"id":{},"type":"function","function":{{"name":{},"arguments":{}}}}}"#,
+            quote(&call.id),
+            quote(&call.name),
+            quote(&call.arguments)
+        ));
+    }
+    format!("[{entries}]")
+}
+
+/// Non-streaming `message`: unchanged for plain text, with `tool_calls` when the model asked for one.
+fn assistant_message(content: &str, calls: &[ToolCall]) -> String {
+    if calls.is_empty() {
+        format!(r#"{{"role":"assistant","content":{}}}"#, quote(content))
+    } else {
+        format!(
+            r#"{{"role":"assistant","content":null,"tool_calls":{}}}"#,
+            tool_calls_json(calls)
+        )
+    }
+}
+
+/// The SSE chunk carrying one or more newly complete tool calls, in OpenAI's incremental shape.
+fn tool_delta_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    start: usize,
+    calls: &[ToolCall],
+) -> String {
+    let mut entries = String::new();
+    for (offset, call) in calls.iter().enumerate() {
+        if offset > 0 {
+            entries.push(',');
+        }
+        entries.push_str(&format!(
+            r#"{{"index":{},"id":{},"type":"function","function":{{"name":{},"arguments":{}}}}}"#,
+            start + offset,
+            quote(&call.id),
+            quote(&call.name),
+            quote(&call.arguments)
+        ));
+    }
+    format!(
+        r#"{{"id":{},"object":"chat.completion.chunk","created":{created},"model":{},"choices":[{{"index":0,"delta":{{"tool_calls":[{entries}]}},"logprobs":null,"finish_reason":null}}]}}"#,
+        quote(id),
+        quote(model)
+    )
 }
 
 /// Sampling knobs from the request. Unknown or out-of-range values fall back to the defaults;
@@ -1460,9 +1766,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_roles_the_contract_does_not_define() {
-        let request = Json::parse(r#"{"messages":[{"role":"tool","content":"x"}]}"#).unwrap();
-        let error = messages_of(&request).expect_err("tool is not supported");
+    fn tool_results_are_accepted_and_unknown_roles_still_rejected() {
+        let tool = Json::parse(r#"{"messages":[{"role":"tool","content":"x"}]}"#).unwrap();
+        let messages = messages_of(&tool).expect("tool is a defined role");
+        assert_eq!(messages[0].role, vipera_tokenizer::Role::Tool);
+        assert_eq!(messages[0].content, "x");
+        let unknown = Json::parse(r#"{"messages":[{"role":"function","content":"x"}]}"#).unwrap();
+        let error = messages_of(&unknown).expect_err("function is not a role");
         assert!(error.contains("unsupported role"), "{error}");
     }
 
@@ -1565,6 +1875,168 @@ mod tests {
                 .and_then(Json::as_str),
             Some("stop")
         );
+    }
+
+    const TOOL_REQUEST: &str = r#"{
+        "model":"qwen2",
+        "messages":[
+            {"role":"system","content":"Use tools."},
+            {"role":"user","content":"Weather in Hanoi?"},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"call_prev","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Hanoi\"}"}}]},
+            {"role":"tool","tool_call_id":"call_prev","content":"{\"temperature\":22}"}
+        ],
+        "tools":[{"type":"function","function":{"name":"get_weather","description":"Look it up",
+            "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],
+        "tool_choice":{"type":"function","function":{"name":"get_weather"}},
+        "stream":true
+    }"#;
+
+    #[test]
+    fn an_openai_client_tool_request_parses() {
+        let request = Json::parse(TOOL_REQUEST).expect("valid client payload");
+        assert_eq!(tools_of(&request), Ok(true));
+        assert!(request.get("stream").and_then(Json::as_bool).unwrap());
+        let messages = messages_of(&request).expect("messages parse");
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2].content, "");
+        assert_eq!(messages[3].role, vipera_tokenizer::Role::Tool);
+        assert_eq!(messages[3].content, r#"{"temperature":22}"#);
+        let no_calls = Json::parse(r#"{"messages":[{"role":"assistant","content":null}]}"#)
+            .expect("valid JSON");
+        assert!(messages_of(&no_calls).is_err());
+    }
+
+    #[test]
+    fn tool_definitions_and_choices_are_validated() {
+        assert_eq!(tools_of(&Json::parse("{}").unwrap()), Ok(false));
+        assert!(tools_of(&Json::parse(r#"{"tool_choice":"auto"}"#).unwrap()).is_err());
+        assert!(tools_of(&Json::parse(r#"{"tools":7}"#).unwrap()).is_err());
+        for body in [
+            r#"{"tools":[{"type":"object","function":{"name":"x"}}]}"#,
+            r#"{"tools":[{"type":"function","function":{"parameters":{}}}]}"#,
+            r#"{"tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"a"}}]}"#,
+            r#"{"tools":[{"type":"function","function":{"name":"a"}}],"tool_choice":{"type":"function","function":{"name":"b"}}}"#,
+        ] {
+            let request = Json::parse(body).unwrap();
+            assert!(tools_of(&request).is_err(), "accepted {body}");
+        }
+        let required = Json::parse(
+            r#"{"tools":[{"type":"function","function":{"name":"a"}}],"tool_choice":"required"}"#,
+        )
+        .unwrap();
+        assert_eq!(tools_of(&required), Ok(true));
+    }
+
+    #[test]
+    fn tagged_calls_follow_the_openai_response_shape() {
+        let (visible, calls) = tool_view(
+            "Checking.\n<|tool_call|>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Hanoi\"}}<|/tool_call|>Done.",
+            true,
+            "abc",
+        )
+        .unwrap();
+        assert_eq!(visible, "Checking.\nDone.");
+        let message = assistant_message(&visible, &calls);
+        let parsed = Json::parse(&message).expect("valid assistant message");
+        assert!(matches!(parsed.get("content"), Some(Json::Null)));
+        let list = parsed
+            .get("tool_calls")
+            .and_then(Json::as_array)
+            .expect("tool_calls");
+        assert_eq!(list.len(), 1);
+        let call = &list[0];
+        assert_eq!(call.get("id").and_then(Json::as_str), Some("call_abc_0"));
+        assert_eq!(call.get("type").and_then(Json::as_str), Some("function"));
+        let function = call.get("function").expect("function");
+        assert_eq!(
+            function.get("name").and_then(Json::as_str),
+            Some("get_weather")
+        );
+        let arguments = function
+            .get("arguments")
+            .and_then(Json::as_str)
+            .expect("JSON-encoded arguments");
+        assert_eq!(
+            Json::parse(arguments)
+                .unwrap()
+                .get("city")
+                .and_then(Json::as_str),
+            Some("Hanoi")
+        );
+        let plain = Json::parse(&assistant_message("hi", &[])).unwrap();
+        assert_eq!(plain.get("content").and_then(Json::as_str), Some("hi"));
+        assert!(plain.get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn tool_stream_delta_is_an_openai_chunk() {
+        let (_, calls) = tool_view(
+            r#"<|tool_call|>{"name":"get_weather","arguments":{"city":"Hanoi"}}<|/tool_call|>"#,
+            true,
+            "abc",
+        )
+        .unwrap();
+        let frame = tool_delta_chunk("chatcmpl-1", 42, "qwen2", 0, &calls);
+        let parsed = Json::parse(&frame).expect("valid SSE frame");
+        assert_eq!(
+            parsed.get("object").and_then(Json::as_str),
+            Some("chat.completion.chunk")
+        );
+        let choice = &parsed
+            .get("choices")
+            .and_then(Json::as_array)
+            .expect("choices")[0];
+        assert!(matches!(choice.get("finish_reason"), Some(Json::Null)));
+        let delta = choice.get("delta").expect("delta");
+        let entries = delta
+            .get("tool_calls")
+            .and_then(Json::as_array)
+            .expect("tool_calls delta");
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.get("index").and_then(Json::as_u32), Some(0));
+        assert_eq!(entry.get("id").and_then(Json::as_str), Some("call_abc_0"));
+        assert_eq!(entry.get("type").and_then(Json::as_str), Some("function"));
+        let function = entry.get("function").expect("function");
+        assert_eq!(
+            function.get("name").and_then(Json::as_str),
+            Some("get_weather")
+        );
+        assert!(
+            Json::parse(
+                function
+                    .get("arguments")
+                    .and_then(Json::as_str)
+                    .expect("JSON-encoded arguments")
+            )
+            .is_ok()
+        );
+        // A request without tools produces exactly the old delta shape.
+        let plain = Json::parse(&chunk("chatcmpl-1", 42, "qwen2", Some("hi"), None, None)).unwrap();
+        let delta = &plain.get("choices").and_then(Json::as_array).unwrap()[0]
+            .get("delta")
+            .unwrap();
+        assert!(delta.get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn partial_tool_tags_are_held_back_and_bad_calls_are_errors() {
+        let (visible, calls) = tool_view("hello <|tool_ca", true, "abc").unwrap();
+        assert_eq!(visible, "hello <|tool_ca");
+        assert!(calls.is_empty());
+        assert_eq!(hold_tool_tag_prefix(&visible), 6);
+        assert_eq!(hold_tool_tag_prefix("hello world"), 11);
+        assert!(tool_view("hello <|tool_call|>{}<|/tool_call|>", true, "abc").is_err());
+        let (_, calls) = tool_view(
+            r#"<|tool_call|>{"name":"f","arguments":"{\"a\":1}"}<|/tool_call|>"#,
+            true,
+            "abc",
+        )
+        .unwrap();
+        assert_eq!(calls[0].arguments, r#"{"a":1}"#);
+        let (visible, calls) = tool_view("<|tool_call|>x", false, "abc").unwrap();
+        assert_eq!(visible, "<|tool_call|>x");
+        assert!(calls.is_empty());
     }
 
     #[test]
