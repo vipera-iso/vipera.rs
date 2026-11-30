@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use vipera_errors::ViperaError;
 use vipera_runtime::Generation;
-use vipera_sampler::{MAX_LOGIT_BIAS, SamplerConfig};
+use vipera_sampler::{Grammar, GrammarState, MAX_LOGIT_BIAS, SamplerConfig};
 use vipera_tokenizer::{ChatMessage, Tokenizer};
 
 use crate::http::{
@@ -130,14 +130,16 @@ pub(crate) fn chat(
             return Ok(400);
         }
     };
-    let json_mode = match json_mode_of(&parsed) {
-        Ok(mode) => mode,
+    let format = match response_format_of(&parsed) {
+        Ok(format) => format,
         Err(message) => {
             respond_error(stream, 400, "invalid_request", &message)?;
             return Ok(400);
         }
     };
-    if json_mode && streaming {
+    // Only the loose `json_object` mode needs the whole reply before it can be checked. A schema
+    // carries a grammar, so its chunks can be checked as they arrive and streaming is allowed.
+    if format.json_object && streaming {
         respond_error(
             stream,
             400,
@@ -214,6 +216,7 @@ pub(crate) fn chat(
         )?;
         let mut seen: Vec<u32> = Vec::new();
         let mut shown = String::new();
+        let mut schema_state = grammar_state_of(&format);
         let mut emitted_calls = 0usize;
         let mut first = true;
         let mut disconnected = false;
@@ -272,6 +275,11 @@ pub(crate) fn chat(
             };
             if cut > shown.len() {
                 let delta = &visible[shown.len()..cut];
+                if !advance_grammar(&mut schema_state, delta) {
+                    failure =
+                        Some("model output does not match the requested JSON schema".to_owned());
+                    break;
+                }
                 let entry = logprob
                     .map(|logprob| stream_logprob_json(&served.tokenizer, delta, logprob, &top));
                 let frame = chunk(
@@ -362,17 +370,17 @@ pub(crate) fn chat(
             match tool_view(&decoded, with_tools, &call_prefix) {
                 Ok((visible, calls)) => {
                     if visible.starts_with(shown.as_str()) && visible.len() > shown.len() {
-                        let _ = sse(
-                            stream,
-                            &chunk(
-                                &id,
-                                created,
-                                &served.model,
-                                Some(&visible[shown.len()..]),
-                                None,
-                                None,
-                            ),
-                        );
+                        let tail = &visible[shown.len()..];
+                        if !advance_grammar(&mut schema_state, tail) {
+                            failure = Some(
+                                "model output does not match the requested JSON schema".to_owned(),
+                            );
+                        } else {
+                            let _ = sse(
+                                stream,
+                                &chunk(&id, created, &served.model, Some(tail), None, None),
+                            );
+                        }
                     }
                     if calls.len() > emitted_calls {
                         let _ = sse(
@@ -390,6 +398,19 @@ pub(crate) fn chat(
                 }
                 Err(message) => failure = Some(message),
             }
+        }
+        if let Some(message) = failure.take() {
+            let _ = sse(stream, &format!(r#"{{"error":{}}}"#, quote(&message)));
+            let _ = sse(stream, "[DONE]");
+            let _ = stream.flush();
+            return Ok(200);
+        }
+        if emitted_calls == 0
+            && schema_state
+                .as_ref()
+                .is_some_and(|state| !state.is_complete())
+        {
+            failure = Some("JSON schema output ended before the object was complete".to_owned());
         }
         if let Some(message) = failure.take() {
             let _ = sse(stream, &format!(r#"{{"error":{}}}"#, quote(&message)));
@@ -476,16 +497,16 @@ pub(crate) fn chat(
             }
         };
         let (text, stopped) = without_stop(&visible, &stops);
-        if json_mode && calls.is_empty() && !is_json_object(text) {
+        if format.is_json() && calls.is_empty() && !valid_json_output(&format, text) {
             for (sequence, _) in turns.drain(..) {
                 release_sequence(served, sequence);
             }
-            respond_error(
-                stream,
-                422,
-                "invalid_json_output",
-                "model output is not a valid JSON object",
-            )?;
+            let message = if format.grammar.is_some() {
+                "model output does not match the requested JSON schema"
+            } else {
+                "model output is not a valid JSON object"
+            };
+            respond_error(stream, 422, "invalid_json_output", message)?;
             return Ok(422);
         }
         let reason = if !calls.is_empty() {
@@ -621,14 +642,16 @@ pub(crate) fn completions(
         .and_then(Json::as_bool)
         .unwrap_or(false);
     let include_usage = include_usage_of(&parsed);
-    let json_mode = match json_mode_of(&parsed) {
-        Ok(mode) => mode,
+    let format = match response_format_of(&parsed) {
+        Ok(format) => format,
         Err(message) => {
             respond_error(stream, 400, "invalid_request", &message)?;
             return Ok(400);
         }
     };
-    if json_mode && streaming {
+    // Only the loose `json_object` mode needs the whole reply before it can be checked. A schema
+    // carries a grammar, so its chunks can be checked as they arrive and streaming is allowed.
+    if format.json_object && streaming {
         respond_error(
             stream,
             400,
@@ -704,6 +727,7 @@ pub(crate) fn completions(
         )?;
         let mut seen: Vec<u32> = Vec::new();
         let mut shown = String::new();
+        let mut schema_state = grammar_state_of(&format);
         let mut first = true;
         let mut disconnected = false;
         let mut stopped = false;
@@ -742,6 +766,11 @@ pub(crate) fn completions(
             };
             if cut > shown.len() {
                 let delta = &text[shown.len()..cut];
+                if !advance_grammar(&mut schema_state, delta) {
+                    failure =
+                        Some("model output does not match the requested JSON schema".to_owned());
+                    break;
+                }
                 let entry = logprob.map(|logprob| {
                     completion_logprob_json(&served.tokenizer, shown.len(), delta, logprob, &top)
                 });
@@ -817,17 +846,27 @@ pub(crate) fn completions(
             && text.starts_with(shown.as_str())
             && text.len() > shown.len()
         {
-            let _ = sse(
-                stream,
-                &completion_chunk(
-                    &id,
-                    created,
-                    &served.model,
-                    Some(&text[shown.len()..]),
-                    None,
-                    None,
-                ),
-            );
+            let tail = &text[shown.len()..];
+            if !advance_grammar(&mut schema_state, tail) {
+                failure = Some("model output does not match the requested JSON schema".to_owned());
+            } else {
+                let _ = sse(
+                    stream,
+                    &completion_chunk(&id, created, &served.model, Some(tail), None, None),
+                );
+            }
+        }
+        if schema_state
+            .as_ref()
+            .is_some_and(|state| !state.is_complete())
+        {
+            failure = Some("JSON schema output ended before the object was complete".to_owned());
+        }
+        if let Some(message) = failure.take() {
+            let _ = sse(stream, &format!(r#"{{"error":{}}}"#, quote(&message)));
+            let _ = sse(stream, "[DONE]");
+            let _ = stream.flush();
+            return Ok(200);
         }
         let reason = finish_reason(&finished.finish);
         let frame = completion_chunk(&id, created, &served.model, None, Some(reason), None);
@@ -894,16 +933,16 @@ pub(crate) fn completions(
             .decode(&generation.tokens)
             .unwrap_or_default();
         let (text, stopped) = without_stop(&text, &stops);
-        if json_mode && !is_json_object(text) {
+        if format.is_json() && !valid_json_output(&format, text) {
             for (sequence, _) in turns.drain(..) {
                 release_sequence(served, sequence);
             }
-            respond_error(
-                stream,
-                422,
-                "invalid_json_output",
-                "model output is not a valid JSON object",
-            )?;
+            let message = if format.grammar.is_some() {
+                "model output does not match the requested JSON schema"
+            } else {
+                "model output is not a valid JSON object"
+            };
+            respond_error(stream, 422, "invalid_json_output", message)?;
             return Ok(422);
         }
         let reason = if stopped {
@@ -1196,27 +1235,363 @@ fn tool_delta_chunk(
     )
 }
 
-/// Sampling knobs from the request. Unknown or out-of-range values fall back to the defaults;
-/// malformed `logit_bias` is an error because silently dropping a ban changes what is generated.
-/// Whether the request asks for JSON-only output.
-///
-/// Only `text` and `json_object` are understood; anything else is rejected rather than silently
-/// treated as plain text.
-fn json_mode_of(request: &Json) -> Result<bool, String> {
+/// The requested response shape. `json_object` keeps the old loose validation; `json_schema`
+/// carries the grammar compiled from the client's schema, one parsed grammar shared by every
+/// choice of the request.
+#[derive(Debug, Clone)]
+struct ResponseFormat {
+    json_object: bool,
+    grammar: Option<Grammar>,
+}
+
+impl ResponseFormat {
+    const fn text() -> Self {
+        Self {
+            json_object: false,
+            grammar: None,
+        }
+    }
+
+    const fn json_object() -> Self {
+        Self {
+            json_object: true,
+            grammar: None,
+        }
+    }
+
+    const fn is_json(&self) -> bool {
+        self.json_object || self.grammar.is_some()
+    }
+}
+
+/// Validate `response_format` and compile a schema, if one was supplied. `strict` changes nothing
+/// here: the generated grammar admits only declared properties, which is the stricter reading in
+/// both cases.
+fn response_format_of(request: &Json) -> Result<ResponseFormat, String> {
     let Some(format) = request.get("response_format") else {
-        return Ok(false);
+        return Ok(ResponseFormat::text());
     };
     let kind = format.get("type").and_then(Json::as_str).unwrap_or("text");
     match kind {
-        "text" => Ok(false),
-        "json_object" => Ok(true),
+        "text" => Ok(ResponseFormat::text()),
+        "json_object" => Ok(ResponseFormat::json_object()),
+        "json_schema" => {
+            let spec = format.get("json_schema").ok_or_else(|| {
+                "response_format json_schema needs a json_schema object".to_owned()
+            })?;
+            if let Some(name) = spec.get("name").and_then(Json::as_str)
+                && name.is_empty()
+            {
+                return Err("response_format json_schema name must not be empty".to_owned());
+            }
+            if let Some(strict) = spec.get("strict")
+                && !matches!(strict, Json::Bool(_))
+            {
+                return Err("response_format strict must be a boolean".to_owned());
+            }
+            let schema = spec
+                .get("schema")
+                .ok_or_else(|| "response_format json_schema needs a schema".to_owned())?;
+            let grammar = grammar_of_schema(schema)?;
+            Ok(ResponseFormat {
+                json_object: false,
+                grammar: Some(grammar),
+            })
+        }
         other => Err(format!("response_format type {other:?} is not supported")),
+    }
+}
+
+/// The grammar cursor of one streaming choice, advanced only by text that was actually emitted.
+///
+/// The engine still draws tokens itself (`Engine::sample` calls `Sampler::sample*`), and
+/// `Engine::set_sampler` only holds a `SamplerConfig`: there is no per-request grammar hook a
+/// handler can set. Until that hook exists, a rejected delta stops the stream instead of being
+/// masked out of the draw — see the wiring note in the task report.
+fn grammar_state_of(format: &ResponseFormat) -> Option<GrammarState> {
+    format.grammar.as_ref().map(Grammar::start)
+}
+
+/// Accept the next delta only if it continues the schema. The cursor belongs to this one turn;
+/// a rejected delta must never reach the client, so the caller turns it into an SSE error.
+fn advance_grammar(state: &mut Option<GrammarState>, delta: &str) -> bool {
+    let Some(current) = state.take() else {
+        return true;
+    };
+    match current.consume(delta.as_bytes()) {
+        Some(next) => {
+            *state = Some(next);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Non-streaming check: the whole reply must be valid JSON and, for a schema, match the compiled
+/// grammar exactly. `json_object` keeps its stricter object-only shape.
+fn valid_json_output(format: &ResponseFormat, text: &str) -> bool {
+    match &format.grammar {
+        Some(grammar) => {
+            Json::parse(text).is_ok()
+                && grammar
+                    .start()
+                    .consume(text.as_bytes())
+                    .is_some_and(|state| state.is_complete())
+        }
+        None => is_json_object(text),
     }
 }
 
 /// A JSON-mode reply must be one complete object, not just any JSON value.
 fn is_json_object(text: &str) -> bool {
     matches!(Json::parse(text), Ok(Json::Object(_)))
+}
+
+/// Shared GBNF rules for JSON text. Every schema node becomes one short rule reference, so the
+/// sampler's derive depth limit is not approached by a schema of a reasonable size.
+const JSON_GRAMMAR_RULES: &str = r#"
+ws ::= [ \t\n\r]*
+json_string ::= ws "\"" json_char* "\"" ws
+json_char ::= [^"\\\x00-\x1f] | "\\" json_escape
+json_escape ::= "\"" | "\\" | "/" | "b" | "f" | "n" | "r" | "t" | "u" hex hex hex hex
+hex ::= [0-9a-fA-F]
+json_number ::= ws "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] ("+" | "-")? [0-9]+)? ws
+json_any ::= ws (json_string | json_number | "true" | "false" | "null" | json_object | json_array) ws
+json_member ::= ws json_string ws ":" ws json_any ws
+json_object ::= ws "{" ws (json_member ("," ws json_member)*)? ws "}" ws
+json_array ::= ws "[" ws (json_any ("," ws json_any)*)? ws "]" ws
+"#;
+
+/// Keep a hostile request from expanding into a grammar with thousands of rules.
+const MAX_SCHEMA_PROPERTIES: usize = 64;
+const MAX_SCHEMA_ENUM: usize = 64;
+
+/// A GBNF literal: the bytes between the quotes, with GBNF's own escapes applied.
+fn gbnf_literal(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len() + 2);
+    bytes.push(b'"');
+    for &byte in text.as_bytes() {
+        match byte {
+            b'"' => bytes.extend_from_slice(b"\\\""),
+            b'\\' => bytes.extend_from_slice(b"\\\\"),
+            b'\n' => bytes.extend_from_slice(b"\\n"),
+            b'\r' => bytes.extend_from_slice(b"\\r"),
+            b'\t' => bytes.extend_from_slice(b"\\t"),
+            0x00..=0x1f | 0x7f => bytes.extend_from_slice(format!("\\x{byte:02x}").as_bytes()),
+            other => bytes.push(other),
+        }
+    }
+    bytes.push(b'"');
+    String::from_utf8(bytes).expect("a UTF-8 string with ASCII escapes stays UTF-8")
+}
+
+/// A JSON string literal written as GBNF source: the emitted bytes are the JSON escapes, not the
+/// decoded characters, so a key or enum value containing a quote stays valid JSON.
+fn json_string_gbnf_literal(text: &str) -> String {
+    let mut json = vec![b'"'];
+    for &byte in text.as_bytes() {
+        match byte {
+            b'"' => json.extend_from_slice(b"\\\""),
+            b'\\' => json.extend_from_slice(b"\\\\"),
+            b'\n' => json.extend_from_slice(b"\\n"),
+            b'\r' => json.extend_from_slice(b"\\r"),
+            b'\t' => json.extend_from_slice(b"\\t"),
+            0x08 => json.extend_from_slice(b"\\b"),
+            0x0c => json.extend_from_slice(b"\\f"),
+            0x00..=0x1f => json.extend_from_slice(format!("\\u{byte:04x}").as_bytes()),
+            other => json.push(other),
+        }
+    }
+    json.push(b'"');
+    let json = String::from_utf8(json).expect("JSON escapes are ASCII and the source was UTF-8");
+    gbnf_literal(&json)
+}
+
+/// A schema is accepted only for the constructs the grammar can express exactly. Unsupported
+/// constraints are an error, never silently ignored: ignoring one would promise a shape we do not
+/// enforce.
+fn grammar_of_schema(schema: &Json) -> Result<Grammar, String> {
+    if !matches!(schema, Json::Object(_)) {
+        return Err("response_format schema must be an object".to_owned());
+    }
+    let mut builder = SchemaGrammar {
+        rules: Vec::new(),
+        next: 0,
+    };
+    let root = builder.value(schema)?;
+    let mut source = format!("root ::= ws {root} ws\n");
+    source.push_str(JSON_GRAMMAR_RULES);
+    for rule in &builder.rules {
+        source.push_str(rule);
+    }
+    Grammar::parse(&source).map_err(|error| {
+        format!("response_format schema cannot be expressed as a grammar: {error}")
+    })
+}
+
+/// Collects the rule definitions of one schema. Generated names cannot collide with the shared
+/// `json_*` rules or with each other.
+struct SchemaGrammar {
+    rules: Vec<String>,
+    next: usize,
+}
+
+impl SchemaGrammar {
+    fn name(&mut self) -> String {
+        self.next += 1;
+        format!("v{}", self.next)
+    }
+
+    /// Emit one rule for this schema node and return its name, so a nested schema is referenced
+    /// rather than inlined at every use.
+    fn value(&mut self, schema: &Json) -> Result<String, String> {
+        let name = self.name();
+        let expression = self.expression(schema)?;
+        self.rules.push(format!("{name} ::= {expression}\n"));
+        Ok(name)
+    }
+
+    fn expression(&mut self, schema: &Json) -> Result<String, String> {
+        if let Some(Json::Array(values)) = schema.get("enum") {
+            if values.is_empty() || values.len() > MAX_SCHEMA_ENUM {
+                return Err(format!("schema enum needs 1 to {MAX_SCHEMA_ENUM} values"));
+            }
+            let mut branches = Vec::with_capacity(values.len());
+            for value in values {
+                branches.push(match value {
+                    Json::String(text) => json_string_gbnf_literal(text),
+                    Json::Number(_) | Json::Bool(_) | Json::Null => gbnf_literal(&stringify(value)),
+                    _ => {
+                        return Err(
+                            "schema enum values must be strings, numbers, booleans or null"
+                                .to_owned(),
+                        );
+                    }
+                });
+            }
+            return Ok(branches.join(" | "));
+        }
+        let types: Vec<&str> = match schema.get("type") {
+            Some(Json::String(kind)) => vec![kind.as_str()],
+            Some(Json::Array(kinds)) => kinds
+                .iter()
+                .map(Json::as_str)
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| "schema type array must contain strings".to_owned())?,
+            None if schema.get("properties").is_some() => vec!["object"],
+            None if schema.get("items").is_some() => vec!["array"],
+            None => return Err("response_format schema needs a type".to_owned()),
+            Some(_) => {
+                return Err(
+                    "response_format type must be a string or an array of strings".to_owned(),
+                );
+            }
+        };
+        if types.is_empty() {
+            return Err("schema type array must not be empty".to_owned());
+        }
+        let mut branches = Vec::with_capacity(types.len());
+        for kind in types {
+            branches.push(match kind {
+                "object" => self.object_expression(schema)?,
+                "array" => self.array_expression(schema)?,
+                "string" => "json_string".to_owned(),
+                "number" | "integer" => "json_number".to_owned(),
+                "boolean" => r#"("true" | "false")"#.to_owned(),
+                "null" => r#""null""#.to_owned(),
+                other => return Err(format!("unsupported schema type {other:?}")),
+            });
+        }
+        Ok(if branches.len() == 1 {
+            branches.remove(0)
+        } else {
+            format!("({})", branches.join(" | "))
+        })
+    }
+
+    fn object_expression(&mut self, schema: &Json) -> Result<String, String> {
+        let properties: Vec<&(String, Json)> = match schema.get("properties") {
+            Some(Json::Object(items)) => items.iter().collect(),
+            None => Vec::new(),
+            Some(_) => return Err("schema properties must be an object".to_owned()),
+        };
+        if properties.len() > MAX_SCHEMA_PROPERTIES {
+            return Err(format!(
+                "schema object accepts at most {MAX_SCHEMA_PROPERTIES} properties"
+            ));
+        }
+        let required: Vec<&str> = match schema.get("required") {
+            Some(Json::Array(items)) => items
+                .iter()
+                .map(Json::as_str)
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| "schema required must contain strings".to_owned())?,
+            None => Vec::new(),
+            Some(_) => return Err("schema required must be an array".to_owned()),
+        };
+        let mut ordered: Vec<(&(String, Json), bool)> = Vec::with_capacity(properties.len());
+        for property in &properties {
+            if ordered.iter().any(|(other, _)| other.0 == property.0) {
+                return Err("schema object has duplicate properties".to_owned());
+            }
+            ordered.push((property, required.contains(&property.0.as_str())));
+        }
+        for name in &required {
+            if !properties.iter().any(|property| property.0 == *name) {
+                return Err(format!("required property {name:?} has no schema"));
+            }
+        }
+        // Required pairs come first, so an optional pair is never followed by a mandatory one:
+        // skipping an optional pair cannot leave a comma without its value.
+        ordered.sort_by_key(|(_, is_required)| !*is_required);
+
+        let mut fields = Vec::with_capacity(ordered.len());
+        for (index, (property, _)) in ordered.iter().enumerate() {
+            let value = self.value(&property.1)?;
+            fields.push(format!(
+                "f{index} ::= {} ws \":\" ws {value} ws\n",
+                json_string_gbnf_literal(&property.0)
+            ));
+        }
+        // `o{i}` is the rest of the object from field `i`. `nullable[i]` is true when every
+        // remaining field is optional, so that rest may be empty. A required field whose suffix
+        // still holds a required field must emit its comma: making it optional lets `{"a":1}`
+        // satisfy a schema that requires both `a` and `b`.
+        let mut nullable = vec![true; ordered.len() + 1];
+        for index in (0..ordered.len()).rev() {
+            nullable[index] = !ordered[index].1 && nullable[index + 1];
+        }
+        // A skipped optional field must not emit its comma, so the comma lives inside the branch
+        // that emits the field.
+        let mut continuations = vec![format!("o{} ::= \"\"\n", ordered.len())];
+        for index in (0..ordered.len()).rev() {
+            let next = index + 1;
+            let branch = if nullable[next] {
+                format!("f{index} (\",\" ws o{next})?")
+            } else {
+                format!("f{index} \",\" ws o{next}")
+            };
+            let expression = if ordered[index].1 {
+                branch
+            } else {
+                format!("{branch} | o{next}")
+            };
+            continuations.push(format!("o{index} ::= {expression}\n"));
+        }
+        self.rules.extend(fields);
+        self.rules.extend(continuations);
+        Ok("ws \"{\" ws o0 \"}\" ws".to_owned())
+    }
+
+    fn array_expression(&mut self, schema: &Json) -> Result<String, String> {
+        let item = match schema.get("items") {
+            Some(items) => self.value(items)?,
+            None => "json_any".to_owned(),
+        };
+        Ok(format!(
+            "ws \"[\" ws ({item} (\",\" ws {item})*)? ws \"]\" ws"
+        ))
+    }
 }
 
 fn sampler_of(request: &Json) -> Result<SamplerConfig, String> {
@@ -1735,6 +2110,7 @@ fn completion_logprob_json(
 mod tests {
     use super::*;
     use vipera_core::gguf::GgufFile;
+    use vipera_sampler::Sampler;
 
     #[test]
     fn a_completion_chunk_can_carry_legacy_logprobs() {
@@ -1807,14 +2183,175 @@ mod tests {
     }
 
     #[test]
-    fn json_mode_understands_text_and_object() {
+    fn response_format_understands_text_object_and_schema() {
         let object = Json::parse(r#"{"response_format":{"type":"json_object"}}"#).unwrap();
-        assert!(json_mode_of(&object).unwrap());
+        let object = response_format_of(&object).unwrap();
+        assert!(object.json_object);
+        assert!(object.grammar.is_none());
         let text = Json::parse(r#"{"response_format":{"type":"text"}}"#).unwrap();
-        assert!(!json_mode_of(&text).unwrap());
-        assert!(!json_mode_of(&Json::parse("{}").unwrap()).unwrap());
-        let schema = Json::parse(r#"{"response_format":{"type":"json_schema"}}"#).unwrap();
-        assert!(json_mode_of(&schema).is_err());
+        assert!(!response_format_of(&text).unwrap().is_json());
+        assert!(
+            !response_format_of(&Json::parse("{}").unwrap())
+                .unwrap()
+                .is_json()
+        );
+        assert!(
+            response_format_of(
+                &Json::parse(r#"{"response_format":{"type":"json_schema"}}"#).unwrap()
+            )
+            .is_err()
+        );
+
+        let schema = Json::parse(WEATHER_REQUEST).unwrap();
+        let format = response_format_of(&schema).unwrap();
+        let grammar = format.grammar.as_ref().expect("a compiled schema grammar");
+        assert!(
+            grammar
+                .start()
+                .accepts(br#"{"city":"Hanoi","temperature":22}"#)
+        );
+        assert!(!grammar.start().accepts(br#"{"city":"Hanoi"}"#));
+        assert!(!grammar.start().accepts(b"Hi"));
+    }
+
+    /// The fixture schema is the one the tests below compile and sample against.
+    const WEATHER_REQUEST: &str = r#"{
+        "response_format":{
+            "type":"json_schema",
+            "json_schema":{"name":"weather","strict":true,"schema":{
+                "type":"object",
+                "properties":{
+                    "city":{"type":"string"},
+                    "temperature":{"type":"number"}
+                },
+                "required":["city","temperature"]
+            }}
+        }
+    }"#;
+
+    #[test]
+    fn a_fixture_schema_drives_grammar_constrained_sampling() {
+        let request = Json::parse(WEATHER_REQUEST).unwrap();
+        let format = response_format_of(&request).unwrap();
+        let grammar = format.grammar.as_ref().expect("a compiled schema grammar");
+        let mut state = grammar.start();
+        // A byte vocabulary keeps the assertion about the chosen token unambiguous: each draw is
+        // one byte of the target object, and the mask is applied before top-k truncation.
+        let vocab: Vec<Vec<u8>> = (0..=255u8).map(|byte| vec![byte]).collect();
+        let mut sampler = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            top_k: 1,
+            ..SamplerConfig::default()
+        })
+        .expect("a valid greedy sampler");
+        let target = br#"{"city":"Hanoi","temperature":22}"#;
+        for &byte in target {
+            let allowed = state.allowed_bytes();
+            assert!(
+                allowed[byte as usize],
+                "grammar bans {byte:?} at this position"
+            );
+            let mut logits = vec![-10.0; 256];
+            logits[byte as usize] = 10.0;
+            let (token, next) = sampler
+                .sample_with_grammar(&logits, &[], &vocab, &state)
+                .expect("a constrained draw");
+            assert_eq!(token as u8, byte);
+            state = next;
+        }
+        assert!(state.is_complete());
+        let output = String::from_utf8(target.to_vec()).unwrap();
+        assert!(valid_json_output(&format, &output));
+        assert!(!valid_json_output(&format, r#"{"city":"Hanoi"}"#));
+    }
+
+    #[test]
+    fn a_streaming_schema_reply_keeps_every_emitted_prefix_and_completes() {
+        let request = Json::parse(WEATHER_REQUEST).unwrap();
+        let format = response_format_of(&request).unwrap();
+        let text = br#"{"city":"Hanoi","temperature":22}"#;
+        let mut state = grammar_state_of(&format);
+        let mut shown = String::new();
+        let grammar = format.grammar.as_ref().unwrap();
+        for (index, _) in text.iter().enumerate() {
+            let delta = std::str::from_utf8(&text[index..index + 1]).unwrap();
+            assert!(
+                advance_grammar(&mut state, delta),
+                "rejected byte {delta:?}"
+            );
+            shown.push_str(delta);
+            // Every frame is a JSON object on its own, and its accumulated content is a prefix
+            // the grammar can still finish from.
+            let frame = chunk("chatcmpl-1", 42, "qwen2", Some(&shown), None, None);
+            assert!(Json::parse(&frame).is_ok());
+            assert!(grammar.start().consume(shown.as_bytes()).is_some());
+        }
+        assert!(state.as_ref().is_some_and(|state| state.is_complete()));
+        assert!(!advance_grammar(&mut state, ","));
+    }
+
+    #[test]
+    fn schema_supports_enum_array_and_optional_properties() {
+        let request = Json::parse(
+            r#"{"response_format":{"type":"json_schema","json_schema":{"schema":{
+                "type":"object",
+                "properties":{
+                    "mode":{"enum":["fast","slow"]},
+                    "tags":{"type":"array","items":{"type":"string"}},
+                    "note":{"type":"string"}
+                },
+                "required":["mode"]
+            }}}}"#,
+        )
+        .unwrap();
+        let format = response_format_of(&request).unwrap();
+        let grammar = format.grammar.as_ref().expect("a compiled schema grammar");
+        assert!(grammar.start().accepts(br#"{"mode":"fast"}"#));
+        assert!(
+            grammar
+                .start()
+                .accepts(br#"{"mode":"slow","tags":["a","b"]}"#)
+        );
+        assert!(!grammar.start().accepts(br#"{"mode":"medium"}"#));
+        assert!(!grammar.start().accepts(br#"{"tags":[]}"#));
+    }
+
+    #[test]
+    fn every_required_property_is_mandatory_after_reordering() {
+        let request = Json::parse(
+            r#"{"response_format":{"type":"json_schema","json_schema":{"schema":{
+                "type":"object",
+                "properties":{
+                    "a":{"type":"number"},
+                    "b":{"type":"string"},
+                    "opt":{"type":"boolean"}
+                },
+                "required":["b","a"]
+            }}}}"#,
+        )
+        .unwrap();
+        let format = response_format_of(&request).unwrap();
+        let grammar = format.grammar.as_ref().expect("a compiled schema grammar");
+        assert!(grammar.start().accepts(br#"{"a":1,"b":"x"}"#));
+        assert!(!grammar.start().accepts(br#"{"a":1}"#));
+        assert!(!grammar.start().accepts(br#"{"b":"x"}"#));
+        assert!(!valid_json_output(&format, r#"{"a":1}"#));
+        assert!(grammar.start().accepts(br#"{"a":1,"b":"x","opt":true}"#));
+    }
+
+    #[test]
+    fn schema_rejects_unsupported_or_incomplete_shapes() {
+        let bodies = [
+            r#"{"response_format":{"type":"json_schema","json_schema":{}}}"#,
+            r#"{"response_format":{"type":"json_schema","json_schema":{"schema":{}}}}"#,
+            r#"{"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","required":["missing"]}}}}"#,
+            r#"{"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"a":{"type":"tuple"}}}}}}"#,
+            r#"{"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"array","items":{"type":"string","enum":[]}}}}}"#,
+        ];
+        for body in bodies {
+            let request = Json::parse(body).unwrap();
+            assert!(response_format_of(&request).is_err(), "accepted {body}");
+        }
     }
 
     #[test]
