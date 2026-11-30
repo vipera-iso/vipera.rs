@@ -1081,6 +1081,10 @@ impl<F: ForwardPass> Engine<F> {
                 all.len() - processed
             )));
         }
+        // Every position in the range pass is work the engine paid for, including the draft suffix
+        // the target rejects. The turn's prefill ranges were charged when they ran; a turn only
+        // speculates while it is outside the batch, so no position is counted twice here.
+        turn.processed += (all.len() - processed) as u64;
 
         // The drafts were proposed from the context; acceptance is the same greedy rule a plain
         // decode would apply, with the turn's own sampler and recent window.
@@ -1995,6 +1999,72 @@ mod tests {
             "the draft path was not timed under Stage::Speculative"
         );
         assert!(generation.log_line.contains("\"speculative\":"));
+    }
+
+    /// Answers a verify pass with a partial acceptance: the first draft token lands, the second
+    /// differs from the target's pick and is rejected. The whole range is still computed.
+    struct PartialVerifyForward {
+        inner: ToyForward,
+        ranges: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl ForwardPass for PartialVerifyForward {
+        fn logits(&mut self, context: &mut ForwardContext<'_>) -> Result<Vec<f32>, ViperaError> {
+            self.inner.logits(context)
+        }
+
+        fn logits_range(
+            &mut self,
+            context: &mut ForwardContext<'_>,
+        ) -> Result<Vec<Vec<f32>>, ViperaError> {
+            self.ranges.borrow_mut().push(context.new_tokens.len());
+            // The draft is [1, 2]: take the first, differ on the second, then stop on 9.
+            let picks = [1u32, 9, 9];
+            Ok((0..context.new_tokens.len())
+                .map(|index| {
+                    let mut logits = vec![0.0f32; self.inner.vocab];
+                    logits[picks[index.min(picks.len() - 1)] as usize] = 10.0;
+                    logits
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn a_rejected_draft_token_is_charged_as_processed() {
+        let ranges = Rc::new(RefCell::new(Vec::new()));
+        let mut config = greedy();
+        config.speculative = true;
+        config.eos = vec![9];
+        let mut engine = engine_with_forward(
+            config,
+            PartialVerifyForward {
+                inner: ToyForward::always(16, 0),
+                ranges: Rc::clone(&ranges),
+            },
+            64,
+        );
+        // Four copies of a four-token cycle, and the sampled 0 continues it, so the draft is
+        // [1, 2] once the remaining-token budget clamps it to two positions.
+        let prompt: Vec<u32> = (0..16).map(|index| (index % 4) as u32).collect();
+        let id = engine.admit(&prompt, 4).unwrap();
+        let generation = engine.generate(id).unwrap();
+
+        assert_eq!(
+            ranges.borrow().as_slice(),
+            &[3usize],
+            "one trailing token and two drafted positions were verified"
+        );
+        assert_eq!(generation.finish, FinishReason::EndOfSequence);
+        assert_eq!(
+            generation.tokens,
+            vec![0, 1, 9],
+            "the first draft token landed, the second was rejected, and 9 ended the turn"
+        );
+        assert_eq!(
+            generation.processed_tokens, 19,
+            "16 prompt tokens plus the 3 verified positions, accepted and rejected alike"
+        );
     }
 
     #[test]
