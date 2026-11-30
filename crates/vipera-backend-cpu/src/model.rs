@@ -2166,6 +2166,7 @@ fn attention(
         0..shape.heads,
         scores,
         out,
+        fast_softmax_enabled(),
     );
 }
 
@@ -2182,6 +2183,7 @@ fn attention_heads(
     heads: std::ops::Range<usize>,
     scores: &mut Vec<f32>,
     out: &mut [f32],
+    fast: bool,
 ) {
     let head_dim = shape.head_dim;
     let group = shape.heads / shape.kv_heads;
@@ -2210,16 +2212,7 @@ fn attention_heads(
             best = best.max(*score);
         }
         let window = &mut scores[..positions];
-        let total = if fast_softmax_enabled() {
-            crate::simd::exp_sum_shifted(window, best)
-        } else {
-            let mut total = 0.0_f32;
-            for score in window.iter_mut() {
-                *score = (*score - best).exp();
-                total += *score;
-            }
-            total
-        };
+        let total = softmax_sum(window, best, fast);
         let inverse = 1.0 / total;
         let output = &mut out[(head - heads.start) * head_dim..][..head_dim];
         output.fill(0.0);
@@ -2455,6 +2448,31 @@ fn fast_softmax_enabled() -> bool {
     })
 }
 
+/// The softmax normalizer every attention kernel uses. `fast` selects the polynomial exp
+/// ([`crate::simd::exp_sum_shifted`]); the other arm uses libm's `exp`. Both arms replace each
+/// score with its exponential and return the sum, so the kernels only have to agree on `fast`,
+/// which the caller passes down instead of reading the switch again.
+#[inline]
+fn softmax_sum(scores: &mut [f32], best: f32, fast: bool) -> f32 {
+    if fast {
+        crate::simd::exp_sum_shifted(scores, best)
+    } else {
+        let mut total = 0.0_f32;
+        for score in scores.iter_mut() {
+            *score = (*score - best).exp();
+            total += *score;
+        }
+        total
+    }
+}
+
+/// The exponential for a kernel whose scores are not contiguous ([`attend_rows_sparse`]). It is
+/// the same polynomial [`softmax_sum`] uses, so the two arms of the switch stay in step.
+#[inline]
+fn softmax_exp(shifted: f32, fast: bool) -> f32 {
+    if fast { exp(shifted) } else { shifted.exp() }
+}
+
 /// The most query heads per key head the shared kernels take; a layer with a larger group keeps the
 /// per-head kernels. Sizes the stack arrays below.
 const MAX_SHARED_GROUP: usize = 16;
@@ -2656,6 +2674,7 @@ fn attention_streaming(
         row,
         head_state,
         out,
+        fast_softmax_enabled(),
     )
 }
 
@@ -2723,6 +2742,7 @@ fn attention_streaming_heads(
     row: &mut Vec<f32>,
     head_state: &mut Vec<f32>,
     out: &mut [f32],
+    fast: bool,
 ) -> Result<(), ViperaError> {
     let head_dim = shape.head_dim;
     let group = shape.heads / shape.kv_heads;
@@ -2859,8 +2879,7 @@ fn attention_streaming_heads(
         }
     }
 
-    // Softmax per head, summed in increasing position order.
-    let fast_softmax = fast_softmax_enabled();
+    // Softmax per head, summed in increasing position order, with the caller's `fast`.
     for local in 0..count {
         let window = &mut scores[local * positions..(local + 1) * positions];
         if refine {
@@ -2871,26 +2890,11 @@ fn attention_streaming_heads(
                 }
             }
             let best = window.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut total = 0.0_f32;
-            for score in window.iter_mut() {
-                *score = (*score - best).exp();
-                total += *score;
-            }
-            head_state[local] = 1.0 / total;
+            head_state[local] = 1.0 / softmax_sum(window, best, fast);
             continue;
         }
         let best = head_state[local];
-        let total = if fast_softmax {
-            crate::simd::exp_sum_shifted(window, best)
-        } else {
-            let mut total = 0.0_f32;
-            for score in window.iter_mut() {
-                *score = (*score - best).exp();
-                total += *score;
-            }
-            total
-        };
-        head_state[local] = 1.0 / total;
+        head_state[local] = 1.0 / softmax_sum(window, best, fast);
     }
 
     // Pass 2: the weighted sum of V, each head accumulating in increasing position order.
@@ -3086,6 +3090,7 @@ fn attention_window_heads(
     heads: std::ops::Range<usize>,
     scratch: &mut AttnScratch,
     out: &mut [f32],
+    fast: bool,
 ) -> Result<(), ViperaError> {
     let head_dim = shape.head_dim;
     let group = shape.heads / shape.kv_heads;
@@ -3182,16 +3187,11 @@ fn attention_window_heads(
         slot += to - from;
     }
 
-    // Softmax over the kept positions, in the order they collected.
+    // Softmax over the kept positions, in the order they collected, with the caller's `fast`.
     for head in 0..count {
         let best = head_state[head];
         let window_scores = &mut scores[head * kept..(head + 1) * kept];
-        let mut total = 0.0_f32;
-        for score in window_scores.iter_mut() {
-            *score = (*score - best).exp();
-            total += *score;
-        }
-        head_state[head] = 1.0 / total;
+        head_state[head] = 1.0 / softmax_sum(window_scores, best, fast);
     }
 
     // Pass 2: the weighted sum of V over the same positions.
@@ -3358,6 +3358,7 @@ fn fold_chunk_block(
     m: &mut [f32],
     d: &mut [f32],
     o: &mut [f32],
+    fast: bool,
 ) {
     let head_dim = shape.head_dim;
     let group = shape.heads / shape.kv_heads;
@@ -3406,16 +3407,7 @@ fn fold_chunk_block(
                 *value *= alpha;
             }
         }
-        let sum = if fast_softmax_enabled() {
-            crate::simd::exp_sum_shifted(scores, m[local])
-        } else {
-            let mut sum = 0.0_f32;
-            for score in scores.iter_mut() {
-                *score = (*score - m[local]).exp();
-                sum += *score;
-            }
-            sum
-        };
+        let sum = softmax_sum(scores, m[local], fast);
         d[local] += sum;
     }
     for kv_head in 0..shape.kv_heads {
@@ -3463,6 +3455,7 @@ fn attention_kv_chunked_heads(
     heads: std::ops::Range<usize>,
     out: &mut [f32],
     workers: usize,
+    fast: bool,
 ) -> Result<(), ViperaError> {
     let count = heads.end - heads.start;
     if count == 0 || positions == 0 {
@@ -3485,6 +3478,7 @@ fn attention_kv_chunked_heads(
             &mut scratch.row,
             &mut scratch.head_state,
             out,
+            fast,
         );
     }
 
@@ -3546,6 +3540,7 @@ fn attention_kv_chunked_heads(
                         &mut part.m,
                         &mut part.d,
                         &mut part.o,
+                        fast,
                     );
                     pending = 0;
                 }
@@ -3564,6 +3559,7 @@ fn attention_kv_chunked_heads(
                     &mut part.m,
                     &mut part.d,
                     &mut part.o,
+                    fast,
                 );
             }
             return Ok(());
@@ -3744,6 +3740,7 @@ fn attention_window_chunked_heads(
     heads: std::ops::Range<usize>,
     out: &mut [f32],
     workers: usize,
+    fast: bool,
 ) -> Result<(), ViperaError> {
     let head_dim = shape.head_dim;
     let group = shape.heads / shape.kv_heads;
@@ -3830,6 +3827,7 @@ fn attention_window_chunked_heads(
                                 &mut part.m,
                                 &mut part.d,
                                 &mut part.o,
+                                fast,
                             );
                             pending = 0;
                         }
@@ -3850,6 +3848,7 @@ fn attention_window_chunked_heads(
                     &mut part.m,
                     &mut part.d,
                     &mut part.o,
+                    fast,
                 );
             }
             return Ok(());
@@ -4188,6 +4187,7 @@ fn softmax_tile_row(
     m: &mut f32,
     d: &mut f32,
     o: &mut [f32],
+    fast: bool,
 ) {
     for weight in &mut weights[visible..] {
         *weight = 0.0;
@@ -4208,7 +4208,7 @@ fn softmax_tile_row(
         }
     }
     *m = largest;
-    *d += crate::simd::exp_sum_shifted(&mut weights[..visible], largest);
+    *d += softmax_sum(&mut weights[..visible], largest, fast);
 }
 
 /// Whether a chunk's attention runs the tiled kernel: one decode of `KV_TILE` K and V rows per
@@ -4295,6 +4295,7 @@ fn attend_runs(
     layer: usize,
     shape: AttnShape,
     out: &mut [f32],
+    fast: bool,
 ) -> Result<(), ViperaError> {
     let entries = positions.len();
     let query = shape.heads * shape.head_dim;
@@ -4320,7 +4321,15 @@ fn attend_runs(
             quant::max_threads().min(entries.div_ceil(QBLOCK))
         }
         .max(1);
-        return attend_rows_shared(q, kv, positions, layer, shape, out, workers);
+        return attend_rows_shared(
+            q,
+            kv,
+            positions,
+            layer,
+            shape,
+            out,
+            TilePolicy { workers, fast },
+        );
     }
     let cap = quant::max_threads().max(1);
     let mut target = out;
@@ -4352,7 +4361,7 @@ fn attend_runs(
                             layer,
                             shape,
                             slot,
-                            1,
+                            TilePolicy { workers: 1, fast },
                         )
                     })
                 })
@@ -4401,9 +4410,19 @@ fn attend_rows_shared(
     layer: usize,
     shape: AttnShape,
     out: &mut [f32],
-    workers: usize,
+    policy: TilePolicy,
 ) -> Result<(), ViperaError> {
-    attend_rows_blocks(q, kv, positions, layer, shape, out, workers, KV_BLOCK)
+    attend_rows_blocks(
+        q,
+        kv,
+        positions,
+        layer,
+        shape,
+        out,
+        policy.workers,
+        KV_BLOCK,
+        policy.fast,
+    )
 }
 
 /// One block's online-softmax state for a few rows: `m` and `d` per `[row][head]`, `o` per
@@ -4464,6 +4483,14 @@ fn fold_kv_block(
     }
 }
 
+/// The per-pass knobs of the tile kernel. Bundled so [`attend_rows_shared`] can hand the caller's
+/// `fast` to the blocks without reading the switch again or growing its argument list.
+#[derive(Debug, Clone, Copy)]
+struct TilePolicy {
+    workers: usize,
+    fast: bool,
+}
+
 /// [`attend_rows_shared`] with the history cut into blocks of `kv_block` positions, a multiple of
 /// [`KV_TILE`]. Each row's attention is the in-order merge ([`fold_kv_block`]) of one softmax
 /// state per block, every state computed from scratch over that block alone, and the blocks sit at
@@ -4486,6 +4513,7 @@ fn attend_rows_blocks(
     out: &mut [f32],
     workers: usize,
     kv_block: usize,
+    fast: bool,
 ) -> Result<(), ViperaError> {
     assert!(kv_block >= KV_TILE && kv_block.is_multiple_of(KV_TILE));
     let entries = positions.len();
@@ -4679,6 +4707,7 @@ fn attend_rows_blocks(
                                 &mut m[at],
                                 &mut d[at],
                                 &mut group_o[slot * head_dim..][..head_dim],
+                                fast,
                             );
                         }
                     }
@@ -4741,6 +4770,7 @@ fn attend_rows_blocks(
                             &mut m[at],
                             &mut d[at],
                             &mut o[slot..][..head_dim],
+                            fast,
                         );
                     }
                     // The value GEMM: every row folds the tile's V rows at its softmax
@@ -4995,6 +5025,7 @@ fn attend_rows_sparse(
     layer: usize,
     shape: AttnShape,
     out: &mut [f32],
+    fast: bool,
 ) -> Result<(), ViperaError> {
     let entries = positions.len();
     let query = shape.heads * shape.head_dim;
@@ -5050,7 +5081,7 @@ fn attend_rows_sparse(
             let mut total = 0.0_f32;
             let mut weights = Vec::with_capacity(selected.len());
             for &p in &selected {
-                let weight = (scores[head * pos + p as usize] - best).exp();
+                let weight = softmax_exp(scores[head * pos + p as usize] - best, fast);
                 weights.push(weight);
                 total += weight;
             }
@@ -5108,6 +5139,7 @@ fn attend_entries(
         assert_eq!(out.len(), entries * query, "one output row per entry");
     }
     let switches = AttentionSwitches::from_env();
+    let fast = fast_softmax_enabled();
     let last = positions.iter().copied().max().unwrap_or(0);
     let lanes = entries.saturating_mul(shape.heads).saturating_mul(last);
 
@@ -5119,7 +5151,7 @@ fn attend_entries(
         if kv_refinekv_enabled() {
             return Err(refinekv_conflict("prefill-sparse"));
         }
-        return attend_rows_sparse(q, kv, positions, layer, shape, out);
+        return attend_rows_sparse(q, kv, positions, layer, shape, out, fast);
     }
     // A prompt chunk asks the same history once per token, with consecutive positions and one KV
     // view between them. One walk of the history over a block of queries reads every K/V row
@@ -5141,7 +5173,7 @@ fn attend_entries(
         if kv_refinekv_enabled() {
             return Err(refinekv_conflict("q-block tile"));
         }
-        return attend_runs(q, kv, positions, layer, shape, out);
+        return attend_runs(q, kv, positions, layer, shape, out, fast);
     }
     // Only the entries are split. Splitting a single entry's heads was measured too: at ctx 1024 a
     // decode step went from 45.3 to 48.7 ms, because every worker decodes the same KV rows again and
@@ -5184,6 +5216,7 @@ fn attend_entries(
                 0..shape.heads,
                 &mut out[..query],
                 workers,
+                fast,
             );
         }
     }
@@ -5217,6 +5250,7 @@ fn attend_entries(
                 0..shape.heads,
                 &mut out[..query],
                 workers,
+                fast,
             );
         }
     }
@@ -5257,6 +5291,7 @@ fn attend_entries(
                                     shape,
                                     heads: heads.start..heads.end,
                                     out: slot,
+                                    fast,
                                 },
                                 &mut local,
                             )
@@ -5271,6 +5306,7 @@ fn attend_entries(
                             shape,
                             heads: caller_heads,
                             out: rest,
+                            fast,
                         },
                         scratch,
                     );
@@ -5311,6 +5347,7 @@ fn attend_entries(
                                 shape,
                                 heads: first..end,
                                 out: slot,
+                                fast,
                             },
                             &mut local,
                         )
@@ -5325,6 +5362,7 @@ fn attend_entries(
                         shape,
                         heads: caller_heads,
                         out: caller_slot,
+                        fast,
                     },
                     scratch,
                 );
@@ -5350,6 +5388,7 @@ fn attend_entries(
                     shape,
                     heads: 0..shape.heads,
                     out: &mut out[entry * query..][..query],
+                    fast,
                 },
                 scratch,
             )?;
@@ -5381,6 +5420,7 @@ fn attend_entries(
                                 shape,
                                 heads: 0..shape.heads,
                                 out: row,
+                                fast,
                             },
                             &mut local,
                         )?;
@@ -5424,6 +5464,7 @@ fn attend_entries(
                             shape,
                             heads: 0..shape.heads,
                             out: row,
+                            fast,
                         },
                         &mut local,
                     )?;
@@ -5463,6 +5504,8 @@ struct AttentionCall<'q, 'k> {
     heads: std::ops::Range<usize>,
     /// Where `heads.len()` rows of `head_dim` values are written, in head order from `heads.start`.
     out: &'q mut [f32],
+    /// The softmax exponential, read once by [`attend_entries`] and passed to every kernel.
+    fast: bool,
 }
 
 trait AttentionAlgorithm {
@@ -5509,6 +5552,7 @@ impl AttentionAlgorithm for BufferedAttention {
             call.heads,
             &mut scratch.scores,
             call.out,
+            call.fast,
         );
         Ok(())
     }
@@ -5538,6 +5582,7 @@ impl AttentionAlgorithm for StreamingAttention {
             &mut scratch.row,
             &mut scratch.head_state,
             call.out,
+            call.fast,
         )
     }
 
@@ -5577,6 +5622,7 @@ fn attend_entry(call: AttentionCall<'_, '_>, scratch: &mut AttnScratch) -> Resul
             call.heads,
             scratch,
             call.out,
+            call.fast,
         );
     }
     // Below the streaming threshold the buffered oracle scores every row and has no selection
@@ -6829,6 +6875,7 @@ mod tests {
                     shape,
                     heads: 0..shape.heads,
                     out: &mut expected[entry * query..][..query],
+                    fast: fast_softmax_enabled(),
                 },
                 &mut scratch,
             )
@@ -6837,7 +6884,19 @@ mod tests {
 
         let reads: Vec<KvRead<'_>> = (0..entries).map(|_| KvRead::of(&kv)).collect();
         let mut shared = vec![0.0_f32; entries * query];
-        attend_rows_shared(&q, &reads, &positions, 0, shape, &mut shared, 1).expect("shared");
+        attend_rows_shared(
+            &q,
+            &reads,
+            &positions,
+            0,
+            shape,
+            &mut shared,
+            TilePolicy {
+                workers: 1,
+                fast: fast_softmax_enabled(),
+            },
+        )
+        .expect("shared");
 
         let worst = expected
             .iter()
@@ -6897,6 +6956,7 @@ mod tests {
                     shape,
                     heads: 0..shape.heads,
                     out: &mut expected[entry * query..][..query],
+                    fast: fast_softmax_enabled(),
                 },
                 &mut scratch,
             )
@@ -6906,8 +6966,19 @@ mod tests {
         let reads: Vec<KvRead<'_>> = (0..entries).map(|_| KvRead::of(&kv)).collect();
         for workers in [1, 2] {
             let mut shared = vec![0.0_f32; entries * query];
-            attend_rows_shared(&q, &reads, &positions, 0, shape, &mut shared, workers)
-                .expect("shared");
+            attend_rows_shared(
+                &q,
+                &reads,
+                &positions,
+                0,
+                shape,
+                &mut shared,
+                TilePolicy {
+                    workers,
+                    fast: fast_softmax_enabled(),
+                },
+            )
+            .expect("shared");
             let worst = expected
                 .iter()
                 .zip(&shared)
@@ -6974,6 +7045,7 @@ mod tests {
                     shape,
                     heads: 0..shape.heads,
                     out: &mut expected[entry * query..][..query],
+                    fast: fast_softmax_enabled(),
                 },
                 &mut scratch,
             )
@@ -6987,7 +7059,19 @@ mod tests {
 
         let reads: Vec<KvRead<'_>> = (0..entries).map(|_| KvRead::of(&kv)).collect();
         let mut shared = vec![0.0_f32; entries * query];
-        attend_rows_shared(&q, &reads, &positions, 0, shape, &mut shared, 1).expect("shared");
+        attend_rows_shared(
+            &q,
+            &reads,
+            &positions,
+            0,
+            shape,
+            &mut shared,
+            TilePolicy {
+                workers: 1,
+                fast: fast_softmax_enabled(),
+            },
+        )
+        .expect("shared");
 
         // Every row matches the reference: the valid prefix of a short row is the reference
         // answer, and the masked tail adds nothing.
@@ -7142,9 +7226,104 @@ mod tests {
             &mut row,
             &mut head_state,
             &mut out,
+            fast_softmax_enabled(),
         )
         .expect("attention");
         out
+    }
+
+    /// One `fast` boolean reaches every kernel: each kernel's output must change when the flag
+    /// flips, and the two kernels must agree within rounding at the same flag.
+    ///
+    /// Bit equality is the wrong bar across these two kernels. `attention_streaming_heads` is a
+    /// numeric policy: it folds V in eight-position blocks and (for an f16 cache) reads rows in
+    /// place through its own dot tree, while `attention_heads` sums positions one at a time over
+    /// a decoded buffer. The other cross-kernel tests in this module hold the same pair to 1e-5,
+    /// not to bits. What proves propagation is the per-kernel bit change below: a kernel that
+    /// re-read the switch or hard-coded one arm cannot make its two outputs differ.
+    #[test]
+    fn one_fast_flag_drives_both_softmax_kernels() {
+        let shape = AttnShape {
+            heads: 6,
+            kv_heads: 2,
+            head_dim: 64,
+        };
+        let q: Vec<f32> = (0..shape.heads * shape.head_dim)
+            .map(|at| ((at * 7 % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let mut storage = Vec::new();
+        let table = [3_u32, 0, 2, 1];
+        let width = shape.kv_heads * shape.head_dim;
+        filled_kv(&mut storage, KvLayout::F16, shape, 16, &table, 17);
+        let kv = KvView {
+            bytes_per_token: 2 * 2 * KvLayout::F16.bytes_per_row(width),
+            storage: &mut storage,
+            table: &table,
+            tokens_per_block: 16,
+            layout: KvLayout::F16,
+        };
+        let bits =
+            |values: &[f32]| -> Vec<u32> { values.iter().map(|value| value.to_bits()).collect() };
+
+        // Index 0 is the buffered oracle, index 1 the streaming kernel; each holds the bits for
+        // fast=true then fast=false.
+        let mut per_kernel: [Vec<Vec<u32>>; 2] = [Vec::new(), Vec::new()];
+        for fast in [true, false] {
+            let (mut k_all, mut v_all, mut scores) = (Vec::new(), Vec::new(), Vec::new());
+            kv.load_layer(0, shape, 17, &mut k_all, &mut v_all)
+                .expect("load");
+            let mut buffered = vec![0.0_f32; shape.heads * shape.head_dim];
+            attention_heads(
+                &q,
+                &k_all,
+                &v_all,
+                17,
+                shape,
+                0..shape.heads,
+                &mut scores,
+                &mut buffered,
+                fast,
+            );
+            let (mut row_scores, mut row, mut head_state) = (Vec::new(), Vec::new(), Vec::new());
+            let mut actual = vec![f32::NAN; shape.heads * shape.head_dim];
+            attention_streaming_heads(
+                &q,
+                &KvRead::of(&kv),
+                // Same source the cache write and `load_layer` use, so a forced row order from a
+                // parallel test cannot make the two kernels read different bytes.
+                AttentionSwitches::from_env().order,
+                false,
+                0,
+                17,
+                shape,
+                0..shape.heads,
+                &mut row_scores,
+                &mut row,
+                &mut head_state,
+                &mut actual,
+                fast,
+            )
+            .expect("streaming attention");
+            let worst = buffered
+                .iter()
+                .zip(&actual)
+                .map(|(one, many)| (one - many).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                worst < 1e-5,
+                "with fast={fast} the two kernels diverged by {worst}"
+            );
+            per_kernel[0].push(bits(&buffered));
+            per_kernel[1].push(bits(&actual));
+        }
+        assert_ne!(
+            per_kernel[0][0], per_kernel[0][1],
+            "the buffered kernel ignored the fast flag"
+        );
+        assert_ne!(
+            per_kernel[1][0], per_kernel[1][1],
+            "the streaming kernel ignored the fast flag"
+        );
     }
 
     /// With sharing on, the streaming kernel is within rounding of the per-head kernel and not
@@ -7432,6 +7611,7 @@ mod tests {
                         shape,
                         heads: 0..shape.heads,
                         out: &mut out,
+                        fast: fast_softmax_enabled(),
                     },
                     &mut scratch,
                 )
@@ -7648,6 +7828,7 @@ mod tests {
                         &mut row_buffer,
                         &mut head_state,
                         out,
+                        fast_softmax_enabled(),
                     )
                     .expect("attention");
                 }
@@ -8381,9 +8562,26 @@ mod tests {
             &mut dense,
         )
         .expect("tiled dispatch");
-        attend_rows_sparse(&q, &reads, &positions, 0, shape, &mut sparse_kernel)
-            .expect("sparse kernel");
-        attend_runs(&q, &reads, &positions, 0, shape, &mut tiled_kernel).expect("tiled kernel");
+        attend_rows_sparse(
+            &q,
+            &reads,
+            &positions,
+            0,
+            shape,
+            &mut sparse_kernel,
+            fast_softmax_enabled(),
+        )
+        .expect("sparse kernel");
+        attend_runs(
+            &q,
+            &reads,
+            &positions,
+            0,
+            shape,
+            &mut tiled_kernel,
+            fast_softmax_enabled(),
+        )
+        .expect("tiled kernel");
         force_prefill_sparse(None);
         pin_attention_qblock(None);
 
@@ -8478,7 +8676,16 @@ mod tests {
             &mut off,
         )
         .expect("the tile with RefineKV off");
-        attend_runs(&q, views, &positions, 0, shape, &mut direct).expect("the tiled kernel");
+        attend_runs(
+            &q,
+            views,
+            &positions,
+            0,
+            shape,
+            &mut direct,
+            fast_softmax_enabled(),
+        )
+        .expect("the tiled kernel");
         force_kv_refinekv(None);
         pin_attention_qblock(None);
 
@@ -8793,6 +9000,7 @@ mod tests {
                         &mut scratch.row,
                         &mut scratch.head_state,
                         &mut expected,
+                        fast_softmax_enabled(),
                     )
                     .expect("serial attention");
                     let magnitude = expected.iter().fold(0.0_f32, |max, v| max.max(v.abs()));
@@ -8809,6 +9017,7 @@ mod tests {
                             range.clone(),
                             &mut shared,
                             workers,
+                            fast_softmax_enabled(),
                         )
                         .expect("shared chunked attention");
                         for (at, (shared, serial)) in shared.iter().zip(&expected).enumerate() {
@@ -8876,6 +9085,7 @@ mod tests {
                             0..shape.heads,
                             &mut out,
                             workers,
+                            fast_softmax_enabled(),
                         )
                         .expect("chunked attention");
                         std::hint::black_box(&out);
@@ -8943,7 +9153,10 @@ mod tests {
                                 0,
                                 shape,
                                 &mut out,
-                                workers,
+                                TilePolicy {
+                                    workers,
+                                    fast: fast_softmax_enabled(),
+                                },
                             )
                             .expect("tile attention");
                         } else {
@@ -8957,6 +9170,7 @@ mod tests {
                                     shape,
                                     heads: 0..shape.heads,
                                     out: &mut out,
+                                    fast: fast_softmax_enabled(),
                                 },
                                 &mut scratch,
                             )
@@ -9010,8 +9224,18 @@ mod tests {
                 })
                 .collect();
             let mut out = vec![0.0_f32; seen.len() * query];
-            attend_rows_blocks(&q, &reads, seen, 0, shape, &mut out, workers, block)
-                .expect("block attention");
+            attend_rows_blocks(
+                &q,
+                &reads,
+                seen,
+                0,
+                shape,
+                &mut out,
+                workers,
+                block,
+                fast_softmax_enabled(),
+            )
+            .expect("block attention");
             out
         };
         body(&run)
@@ -9180,6 +9404,7 @@ mod tests {
                     &mut m[row],
                     &mut d[row],
                     &mut o[row * HD..][..HD],
+                    fast_softmax_enabled(),
                 );
             }
             std::hint::black_box((&scores, &o));
@@ -9256,7 +9481,15 @@ mod tests {
                     for (slot, block) in [1_usize << 40, KV_BLOCK].into_iter().enumerate() {
                         let mut out = vec![0.0_f32; entries * query];
                         attend_rows_blocks(
-                            &q, &reads, &positions, 0, shape, &mut out, workers, block,
+                            &q,
+                            &reads,
+                            &positions,
+                            0,
+                            shape,
+                            &mut out,
+                            workers,
+                            block,
+                            fast_softmax_enabled(),
                         )
                         .expect("tile attention");
                         for value in &out {
@@ -9314,8 +9547,19 @@ mod tests {
             for _ in 0..4 {
                 let started = Instant::now();
                 for _ in 0..2 {
-                    attend_rows_shared(&q, &reads, &positions, 0, shape, &mut out, 1)
-                        .expect("tile attention");
+                    attend_rows_shared(
+                        &q,
+                        &reads,
+                        &positions,
+                        0,
+                        shape,
+                        &mut out,
+                        TilePolicy {
+                            workers: 1,
+                            fast: fast_softmax_enabled(),
+                        },
+                    )
+                    .expect("tile attention");
                     std::hint::black_box(&out);
                 }
                 best = best.min(started.elapsed().as_secs_f64() * 1e3 / 2.0);
@@ -9397,8 +9641,19 @@ mod tests {
                 for off in [true, false] {
                     BATCH_HEADS_OFF.store(off, std::sync::atomic::Ordering::Relaxed);
                     let mut out = vec![0.0_f32; entries * query];
-                    attend_rows_shared(&q, &reads, &positions, 0, shape, &mut out, 1)
-                        .expect("tile attention");
+                    attend_rows_shared(
+                        &q,
+                        &reads,
+                        &positions,
+                        0,
+                        shape,
+                        &mut out,
+                        TilePolicy {
+                            workers: 1,
+                            fast: fast_softmax_enabled(),
+                        },
+                    )
+                    .expect("tile attention");
                     arms.push(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
                 }
                 BATCH_HEADS_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -9455,6 +9710,7 @@ mod tests {
                 shape,
                 heads: 0..shape.heads,
                 out: &mut expected,
+                fast: fast_softmax_enabled(),
             },
             &mut scratch,
         )
@@ -9472,6 +9728,7 @@ mod tests {
             0..shape.heads,
             &mut chunked,
             4,
+            fast_softmax_enabled(),
         )
         .expect("chunked attention");
 
@@ -9497,6 +9754,7 @@ mod tests {
             0..shape.heads,
             &mut one,
             1,
+            fast_softmax_enabled(),
         )
         .expect("one-worker attention");
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
@@ -9661,6 +9919,7 @@ mod tests {
             0..shape.heads,
             &mut AttnScratch::default(),
             &mut got,
+            fast_softmax_enabled(),
         )
         .expect("window kernel");
 
@@ -9726,6 +9985,7 @@ mod tests {
                 0..shape.heads,
                 &mut chunked,
                 workers,
+                fast_softmax_enabled(),
             )
             .expect("chunked window kernel");
             let worst = chunked
@@ -9806,6 +10066,7 @@ mod tests {
                 0..shape.heads,
                 &mut AttnScratch::default(),
                 &mut out,
+                fast_softmax_enabled(),
             )
             .expect("window kernel over a ring table");
             out
@@ -9881,6 +10142,7 @@ mod tests {
                             range.clone(),
                             &mut AttnScratch::default(),
                             &mut exact,
+                            fast_softmax_enabled(),
                         )
                         .expect("per-head window kernel");
                         attention_window_heads(
@@ -9896,6 +10158,7 @@ mod tests {
                             range.clone(),
                             &mut AttnScratch::default(),
                             &mut shared,
+                            fast_softmax_enabled(),
                         )
                         .expect("shared window kernel");
                         for (at, (shared, exact)) in shared.iter().zip(&exact).enumerate() {
@@ -9926,6 +10189,7 @@ mod tests {
                                 range.clone(),
                                 &mut chunked_exact,
                                 workers,
+                                fast_softmax_enabled(),
                             )
                             .expect("per-head chunked window kernel");
                             let mut chunked = vec![0.0_f32; count * head_dim];
@@ -9940,6 +10204,7 @@ mod tests {
                                 range.clone(),
                                 &mut chunked,
                                 workers,
+                                fast_softmax_enabled(),
                             )
                             .expect("shared chunked window kernel");
                             for (at, (chunked, chunked_exact)) in
