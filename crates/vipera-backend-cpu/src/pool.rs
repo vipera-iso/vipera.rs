@@ -19,6 +19,7 @@
 //! own output buffer afterwards. Copying a chunk back costs microseconds against a `matvec` that
 //! reads megabytes.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::Scope;
@@ -85,6 +86,63 @@ pub(crate) struct Pool<'d, const B: usize> {
     tiles: std::sync::Mutex<Vec<Vec<i8>>>,
 }
 
+/// Map each worker to `(NUMA node index, CPU id)`, round-robin over nodes and, within a node,
+/// over its CPUs.
+///
+/// With fewer than two CPU-bearing nodes every worker stays unbound: pinning on a one-node machine
+/// would confine all workers to a subset of the CPUs for no locality gain, so the behavior is the
+/// same as before NUMA placement existed. That is the skip path, not a missing implementation.
+fn assign_worker_cpus(threads: usize, nodes: &[Vec<usize>]) -> Vec<Option<(usize, usize)>> {
+    if nodes.len() < 2 {
+        return vec![None; threads];
+    }
+    let mut used = vec![0usize; nodes.len()];
+    let mut assigned = Vec::with_capacity(threads);
+    for worker in 0..threads {
+        let node = worker % nodes.len();
+        if nodes[node].is_empty() {
+            assigned.push(None);
+            continue;
+        }
+        let cpu = nodes[node][used[node] % nodes[node].len()];
+        used[node] += 1;
+        assigned.push(Some((node, cpu)));
+    }
+    assigned
+}
+
+/// Bind the calling worker to `cpu`, best effort.
+///
+/// `std` has no thread-affinity API, and this crate may add neither a dependency nor new `unsafe`;
+/// the binding therefore goes through util-linux `taskset -pc <cpu> <tid>`. The thread id comes from
+/// `/proc/thread-self`, which names the calling thread rather than the process.
+///
+/// The reason is returned when there is nothing to bind: no procfs thread symlink (not Linux), no
+/// `taskset` binary, or a cgroup/permission mask that refuses the CPU. In each case the worker keeps
+/// the CPU set it already had — the one-node behavior — instead of failing the pass.
+fn pin_current_thread(cpu: usize) -> Result<(), &'static str> {
+    let target = std::fs::read_link("/proc/thread-self")
+        .map_err(|_| "no /proc/thread-self (no Linux procfs for this thread)")?;
+    let tid = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("unexpected /proc/thread-self target")?;
+    let cpu = cpu.to_string();
+    let status = std::process::Command::new("taskset")
+        .arg("-pc")
+        .arg(&cpu)
+        .arg(tid)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|_| "util-linux taskset is not available")?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("taskset refused the CPU (cgroup mask or permissions)")
+    }
+}
+
 impl<'d, const B: usize> Pool<'d, B> {
     /// Start `threads` workers inside `scope`.
     pub(crate) fn new<'scope>(scope: &'scope Scope<'scope, 'd>, threads: usize) -> Self
@@ -93,13 +151,22 @@ impl<'d, const B: usize> Pool<'d, B> {
     {
         let (sender, replies) = mpsc::channel();
         let (prepared_sender, prepared) = mpsc::channel();
+        let nodes = vipera_core::hardware::numa_cpu_lists(Path::new("/sys/devices/system/node"));
+        let placement = assign_worker_cpus(threads, &nodes);
         let mut workers = Vec::with_capacity(threads);
-        for _ in 0..threads {
+        for cpu in placement {
             let (jobs, queue) = mpsc::channel::<Task<'d, B>>();
             workers.push(jobs);
             let sender = sender.clone();
             let prepared_sender = prepared_sender.clone();
-            scope.spawn(move || run_worker(&queue, &sender, &prepared_sender));
+            scope.spawn(move || {
+                if let Some((_node, cpu)) = cpu {
+                    // Best effort: the skip reasons are documented on `pin_current_thread`. A
+                    // worker that could not be bound keeps the CPU set it had before this change.
+                    let _ = pin_current_thread(cpu);
+                }
+                run_worker(&queue, &sender, &prepared_sender)
+            });
         }
         Self {
             workers,
@@ -499,6 +566,51 @@ fn run_worker<'d, const B: usize>(
 mod tests {
     use super::*;
     use crate::quant::OwnedActivation;
+
+    #[test]
+    fn one_numa_node_leaves_every_worker_unbound() {
+        // The skip path: a one-node machine (or no sysfs at all) must keep the original behavior,
+        // with every CPU available to every worker.
+        assert_eq!(assign_worker_cpus(4, &[vec![0, 1, 2, 3]]), vec![None; 4]);
+        assert_eq!(assign_worker_cpus(4, &[]), vec![None; 4]);
+    }
+
+    #[test]
+    fn workers_are_split_evenly_across_two_numa_nodes() {
+        let nodes = vec![vec![0, 1], vec![2, 3]];
+        assert_eq!(
+            assign_worker_cpus(6, &nodes),
+            vec![
+                Some((0, 0)),
+                Some((1, 2)),
+                Some((0, 1)),
+                Some((1, 3)),
+                Some((0, 0)),
+                Some((1, 2)),
+            ]
+        );
+        assert!(assign_worker_cpus(0, &nodes).is_empty());
+    }
+
+    #[test]
+    fn uneven_nodes_round_robin_within_each_node() {
+        let nodes = vec![vec![0], vec![2, 3, 4]];
+        assert_eq!(
+            assign_worker_cpus(5, &nodes),
+            vec![
+                Some((0, 0)),
+                Some((1, 2)),
+                Some((0, 0)),
+                Some((1, 3)),
+                Some((0, 0)),
+            ]
+        );
+        // A node without CPUs gets no worker; its slots stay unbound rather than panicking.
+        assert_eq!(
+            assign_worker_cpus(3, &[vec![], vec![2]]),
+            vec![None, Some((1, 2)), None]
+        );
+    }
 
     #[test]
     fn a_panicking_worker_returns_an_error_instead_of_hanging() {

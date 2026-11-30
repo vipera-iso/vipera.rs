@@ -153,6 +153,58 @@ pub fn count_numa_nodes(root: &Path) -> u32 {
     count.max(1) as u32
 }
 
+/// Parse a sysfs `cpulist` such as `0-3,7,8-10` into a sorted, duplicate-free list of CPU ids.
+///
+/// Malformed ranges are dropped rather than guessed at: a kernel file that cannot be parsed must
+/// not silently turn into a worker pinned to the wrong CPU.
+pub fn parse_cpulist(text: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let range = match item.split_once('-') {
+            Some((first, last)) => {
+                match (first.trim().parse::<usize>(), last.trim().parse::<usize>()) {
+                    (Ok(first), Ok(last)) if first <= last => Some((first, last)),
+                    _ => None,
+                }
+            }
+            None => item.parse::<usize>().ok().map(|cpu| (cpu, cpu)),
+        };
+        if let Some((first, last)) = range {
+            cpus.extend(first..=last);
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus
+}
+
+/// CPU ids of each NUMA node that has CPUs, ordered by node number.
+///
+/// Reads `cpulist` from `/sys/devices/system/node/node<number>/`. Nodes with no CPUs are dropped:
+/// they cannot host a worker. An absent or unreadable sysfs tree returns an empty list, which tells
+/// the caller there is no NUMA placement to honour.
+pub fn numa_cpu_lists(root: &Path) -> Vec<Vec<usize>> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u32, Vec<usize>)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let number = entry
+                .file_name()
+                .to_str()?
+                .strip_prefix("node")?
+                .parse::<u32>()
+                .ok()?;
+            let cpus = parse_cpulist(&std::fs::read_to_string(entry.path().join("cpulist")).ok()?);
+            (!cpus.is_empty()).then_some((number, cpus))
+        })
+        .collect();
+    found.sort_unstable_by_key(|(number, _)| *number);
+    found.into_iter().map(|(_, cpus)| cpus).collect()
+}
+
 /// Parse `nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version,compute_cap`.
 ///
 /// Memory is reported in MiB. A malformed row is skipped rather than treated as a device with zero
@@ -232,6 +284,42 @@ core id\t\t: 0
         let root = std::env::temp_dir().join("vipera-numa-test-absent");
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(count_numa_nodes(&root), 1);
+    }
+
+    #[test]
+    fn parses_sysfs_cpu_lists() {
+        assert_eq!(parse_cpulist("0-3,7,8-10\n"), vec![0, 1, 2, 3, 7, 8, 9, 10]);
+        assert_eq!(parse_cpulist(" 2 , 1,2-3 "), vec![1, 2, 3]);
+        assert!(parse_cpulist("").is_empty());
+        assert!(parse_cpulist("3-1,x,1--2").is_empty());
+    }
+
+    #[test]
+    fn reads_numbered_node_cpu_lists_in_node_order() {
+        let root = std::env::temp_dir().join("vipera-numa-cpulist-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("node0")).unwrap();
+        std::fs::create_dir_all(root.join("node1")).unwrap();
+        std::fs::create_dir_all(root.join("nodeX")).unwrap();
+        std::fs::write(root.join("node0/cpulist"), "0-3\n").unwrap();
+        std::fs::write(root.join("node1/cpulist"), "4-7\n").unwrap();
+        std::fs::write(root.join("nodeX/cpulist"), "8\n").unwrap();
+        assert_eq!(
+            numa_cpu_lists(&root),
+            vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]
+        );
+        // A node with no CPUs cannot host a worker, so it is not a placement target.
+        std::fs::create_dir_all(root.join("node2")).unwrap();
+        std::fs::write(root.join("node2/cpulist"), "\n").unwrap();
+        assert_eq!(numa_cpu_lists(&root).len(), 2);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reports_no_numa_placement_when_sysfs_is_absent() {
+        let root = std::env::temp_dir().join("vipera-numa-cpulist-absent");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(numa_cpu_lists(&root).is_empty());
     }
 
     #[test]
