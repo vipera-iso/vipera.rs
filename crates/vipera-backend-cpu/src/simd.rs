@@ -11549,14 +11549,13 @@ mod q6k_repack_tests {
         (actual - expected).abs() <= 2e-4 * (1.0 + expected.abs())
     }
 
-    /// The repack dot against `q6k_dot_q8` (the engine's integer row kernel): the parity the
-    /// row kernels themselves hold. The scalar form of the kernel computes the same integer
-    /// math and is covered by `q6k_repack_rows_do_not_depend_on_the_pack_offset`.
+    /// The scalar fallback runs on every host, VNNI512 or not. It is checked against the engine's
+    /// independent integer row kernel over the raw (unrepacked) bytes, and bit-for-bit against the
+    /// AVX-512/VNNI path when this host has it. There is deliberately no early return on
+    /// `!vnni512_available()`: a machine without VNNI512 must still exercise the scalar kernel.
     #[test]
     fn q6k_repack_dot_matches_the_row_kernels() {
-        if !vnni512_available() {
-            return;
-        }
+        let vnni = vnni512_available();
         let mut rng = Rng(0x5eed_0f11_0000_0031);
         for trial in 0..16 {
             let blocks = 1 + trial % 4;
@@ -11568,23 +11567,37 @@ mod q6k_repack_tests {
             let repack = pack_q6k_iqk(&data, stride, 0, 4);
             for row in 0..4 {
                 let row_bytes = &data[row * stride..][..stride];
-                let fast = q6k_repack_dot(&repack, row, &xq);
+                // Unconditional: this is the fallback a non-VNNI512 CPU actually runs.
+                let scalar = q6k_repack_dot_scalar(&repack, row, &xq);
+                // Independent reference: `q6k_dot_q8` unpacks the raw Q6_K bytes itself, so it
+                // catches a wrong pack too, not only a wrong dot over the repack.
                 let q8 = crate::quant::q6k_dot_q8(row_bytes, &xq);
                 assert!(
-                    close(fast, q8),
-                    "trial {trial} row {row}: repack {fast} vs q6k_dot_q8 {q8}"
+                    close(scalar, q8),
+                    "trial {trial} row {row}: scalar repack {scalar} vs q6k_dot_q8 {q8}"
                 );
+                if vnni {
+                    // On this host `q6k_repack_dot` is the AVX-512/VNNI path (the guard above
+                    // makes it so), so no `unsafe` is needed in the test to reach it.
+                    let vnni_dot = q6k_repack_dot(&repack, row, &xq);
+                    assert_eq!(
+                        scalar.to_bits(),
+                        vnni_dot.to_bits(),
+                        "trial {trial} row {row}: scalar {scalar} vs VNNI {vnni_dot} differ bit-for-bit"
+                    );
+                }
+                // Without VNNI512 there is no vector path on this host to bit-compare against;
+                // the scalar fallback is still checked above with the independent `q6k_dot_q8`
+                // reference. The bit-for-bit assertion runs on hosts that do have VNNI512.
             }
         }
     }
 
     /// A row's repack value must not depend on where the pack put it: the same rows packed at
-    /// different `first_row` offsets give the same dots, bit for bit.
+    /// different `first_row` offsets give the same dots, bit for bit. This runs on VNNI512 and
+    /// non-VNNI512 hosts alike: `q6k_repack_dot` dispatches to scalar on the latter.
     #[test]
     fn q6k_repack_rows_do_not_depend_on_the_pack_offset() {
-        if !vnni512_available() {
-            return;
-        }
         let mut rng = Rng(0x5eed_0f11_0000_0032);
         let cols = 512;
         let blocks = cols / 256;
