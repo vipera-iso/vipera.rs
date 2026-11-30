@@ -3,6 +3,8 @@
 //! Fixtures are built in memory, never committed, so they cannot rot and every byte is visible in the
 //! test that depends on it.
 
+use std::time::{Duration, Instant};
+
 use vipera_core::gguf::{GgmlType, GgufFile};
 
 /// One metadata entry, already encoded as type tag + value bytes.
@@ -297,4 +299,40 @@ fn many_distinct_tensor_names_parse_without_panic() {
 
     let file = GgufFile::parse(&bytes).expect("distinct names parse");
     assert_eq!(file.tensors.len(), count);
+}
+
+#[test]
+fn long_distinct_tensor_names_are_checked_in_linear_time() {
+    // A pairwise duplicate scan degenerates to O(n^2) string comparisons; long shared prefixes make
+    // those comparisons expensive. The budget is generous so a loaded machine still passes.
+    let count = 40_000usize;
+    let prefix = "blk.0.attention.weight.".repeat(6);
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"GGUF");
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&(count as u64).to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // no metadata
+    for i in 0..count {
+        let name = format!("{prefix}{i:04}");
+        let name_bytes = name.as_bytes();
+        bytes.extend_from_slice(&(name_bytes.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(name_bytes);
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // rank 1
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // dim 1
+        bytes.extend_from_slice(&GgmlType::F32.id().to_le_bytes());
+        bytes.extend_from_slice(&((i as u64) * 4).to_le_bytes()); // offset
+    }
+    while bytes.len() % 32 != 0 {
+        bytes.push(0);
+    }
+    bytes.extend(std::iter::repeat_n(0u8, count * 4));
+
+    let started = Instant::now();
+    let file = GgufFile::parse(&bytes).expect("distinct names parse");
+    let elapsed = started.elapsed();
+    assert_eq!(file.tensors.len(), count);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "duplicate checking took {elapsed:?} for {count} long names"
+    );
 }

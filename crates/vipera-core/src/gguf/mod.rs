@@ -8,7 +8,7 @@ pub mod metadata;
 pub mod reader;
 pub mod types;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use vipera_errors::ViperaError;
 use vipera_traits::Fnv1a64;
@@ -195,6 +195,7 @@ impl GgufFile {
 
         let capacity = usize::try_from(tensor_count.min(4096)).unwrap_or(0);
         let mut tensors = Vec::with_capacity(capacity);
+        let mut names = HashSet::with_capacity(capacity);
         for _ in 0..tensor_count {
             let info_offset = reader.offset();
             let name = reader.string()?;
@@ -218,10 +219,7 @@ impl GgufFile {
             }
             let ty = GgmlType::from_id(reader.u32()?)?;
             let offset = reader.u64()?;
-            if tensors
-                .iter()
-                .any(|existing: &TensorInfo| existing.name == name)
-            {
+            if !names.insert(name.clone()) {
                 return Err(ViperaError::parse(
                     info_offset,
                     format!("tensor \"{name}\" appears more than once"),
