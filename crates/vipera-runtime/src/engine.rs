@@ -444,6 +444,13 @@ impl<F: ForwardPass> Engine<F> {
         &self.kv
     }
 
+    /// Mutable access to the one forward pass, for a host method the [`ForwardPass`] trait does not
+    /// expose (the embeddings route asks the CPU backend for its hidden state). The caller holds
+    /// the same engine lock the scheduler uses, so no two passes can run at once.
+    pub fn forward_mut(&mut self) -> &mut F {
+        &mut self.forward
+    }
+
     /// A sequence by id.
     pub fn sequence(&self, id: u64) -> Option<&Sequence> {
         self.sequences.get(&id)

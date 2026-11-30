@@ -1041,6 +1041,7 @@ impl CpuBackend {
                     },
                     need_logits,
                     need_logits,
+                    None,
                 )?;
                 if need_logits {
                     // The projection only runs for the final chunk; intermediate
@@ -1090,9 +1091,69 @@ impl CpuBackend {
             },
             true,
             false,
+            None,
         );
         context.kv = kv;
         results
+    }
+
+    /// Pooled hidden state of the last input token, from one forward pass over `tokens`.
+    ///
+    /// This is last-token pooling: the row the output norm would feed to the LM head, before that
+    /// projection. The caller owns the pooling policy (L2 normalisation, for the HTTP endpoint), so
+    /// the raw row comes back here. Each position is written to its own one-token KV block in a
+    /// scratch buffer, so the cached sequences the engine is serving are never touched.
+    pub fn embeddings(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ViperaError> {
+        if tokens.is_empty() {
+            return Err(ViperaError::invalid_argument(
+                "an embedding needs at least one token",
+            ));
+        }
+        let bytes_per_token = self.config.kv_bytes_per_token();
+        let kv_len = usize::try_from(bytes_per_token)
+            .ok()
+            .and_then(|bytes| tokens.len().checked_mul(bytes))
+            .ok_or_else(|| {
+                ViperaError::infeasible("embedding prompt is too long for a KV buffer")
+            })?;
+        let table: Vec<u32> = (0..tokens.len())
+            .map(|position| {
+                u32::try_from(position).map_err(|_| {
+                    ViperaError::infeasible("an embedding prompt exceeds 32-bit positions")
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let mut kv = vec![0_u8; kv_len];
+        let mut hidden = vec![0.0; self.config.hidden];
+        let mut start = 0;
+        while start < tokens.len() {
+            let end = (start + MAX_BATCH).min(tokens.len());
+            let mut entries: Vec<BatchEntry<'_>> = (start..end)
+                .map(|index| BatchEntry {
+                    tokens,
+                    new_tokens: &tokens[index..index + 1],
+                    first_position: table[index],
+                    block_table: &table,
+                    tokens_per_block: 1,
+                    bytes_per_token,
+                })
+                .collect();
+            self.run_batch(
+                &mut BatchContext {
+                    kv: &mut kv,
+                    entries: &mut entries,
+                },
+                false,
+                false,
+                if end == tokens.len() {
+                    Some(&mut hidden)
+                } else {
+                    None
+                },
+            )?;
+            start = end;
+        }
+        Ok(hidden)
     }
 
     /// A batched decode step, one new token per sequence.
@@ -1106,6 +1167,7 @@ impl CpuBackend {
         batch: &mut BatchContext<'_, '_>,
         need_logits: bool,
         only_last: bool,
+        last_hidden: Option<&mut [f32]>,
     ) -> Result<Vec<Vec<f32>>, ViperaError> {
         let size = batch.entries.len();
         if size == 0 {
@@ -1118,6 +1180,11 @@ impl CpuBackend {
             .iter()
             .any(|entry| entry.new_tokens.len() != 1)
         {
+            if last_hidden.is_some() {
+                return Err(ViperaError::invalid_argument(
+                    "hidden-state capture needs one token per entry",
+                ));
+            }
             if only_last {
                 // Fallback only ever runs for multi-token entries; a prefill
                 // chunk is single-token per entry, so this is unreachable
@@ -1159,6 +1226,9 @@ impl CpuBackend {
         let BatchContext { kv, entries } = batch;
         let mut rest: &mut [BatchEntry<'_>] = entries;
         let mut results: Vec<Vec<f32>> = Vec::with_capacity(size);
+        // Only the final piece supplies the hidden state of the final input token; earlier pieces
+        // would overwrite the caller's buffer with rows that are no longer the last one.
+        let mut last_hidden = last_hidden;
         while !rest.is_empty() {
             let width = if rest.len() <= 8 {
                 rest.len()
@@ -1169,6 +1239,11 @@ impl CpuBackend {
             let is_last_piece = rest.len() == width;
             let piece_need_logits = need_logits && (!only_last || is_last_piece);
             let piece_only_last = only_last && is_last_piece;
+            let piece_last_hidden = if is_last_piece {
+                last_hidden.take()
+            } else {
+                None
+            };
             let (head, tail) = rest.split_at_mut(width);
             rest = tail;
             macro_rules! dispatch {
@@ -1180,6 +1255,7 @@ impl CpuBackend {
                                 exactly::<$width, _>(head)?,
                                 piece_need_logits,
                                 piece_only_last,
+                                piece_last_hidden,
                             )
                             .map(|piece| results.extend(piece)),
                         )*
@@ -1207,6 +1283,7 @@ impl CpuBackend {
         contexts: &mut [BatchEntry<'_>; B],
         need_logits: bool,
         only_last: bool,
+        last_hidden: Option<&mut [f32]>,
     ) -> Result<Vec<Vec<f32>>, ViperaError> {
         if contexts.iter().any(|context| context.tokens_per_block == 0) {
             return Err(ViperaError::invalid_argument(
@@ -1533,6 +1610,18 @@ impl CpuBackend {
                 crate::profile::note(crate::profile::Phase::Elem, at);
             }
 
+            if let Some(out) = last_hidden {
+                let row = last_hidden_row(&batch.x, hidden, B)?;
+                if out.len() != row.len() {
+                    return Err(ViperaError::invalid_argument(format!(
+                        "hidden-state buffer holds {} values, expected {}",
+                        out.len(),
+                        row.len()
+                    )));
+                }
+                out.copy_from_slice(&row);
+            }
+
             if need_logits && only_last {
                 let entry = B - 1;
                 rms_norm(
@@ -1594,6 +1683,24 @@ fn rows<const B: usize>(data: &[f32], width: usize) -> [&[f32]; B] {
     std::array::from_fn(|entry| &data[entry * width..][..width])
 }
 
+/// The final entry's residual stream out of a token-major batch scratch.
+///
+/// This is the hidden state the embeddings route pools: it is the row the output norm and the LM
+/// head consume, and taking it here costs no extra projection.
+fn last_hidden_row(scratch: &[f32], width: usize, entries: usize) -> Result<Vec<f32>, ViperaError> {
+    let start = entries
+        .checked_sub(1)
+        .and_then(|last| last.checked_mul(width))
+        .ok_or_else(|| ViperaError::invalid_argument("a hidden-state pool needs a token"))?;
+    let end = start
+        .checked_add(width)
+        .ok_or_else(|| ViperaError::infeasible("hidden-state row overflows"))?;
+    scratch
+        .get(start..end)
+        .map(<[f32]>::to_vec)
+        .ok_or_else(|| ViperaError::internal("hidden-state scratch is shorter than the batch"))
+}
+
 /// A mutable array of exactly `B` entries, or an error naming the batch it was given.
 fn exactly<const B: usize, T>(slice: &mut [T]) -> Result<&mut [T; B], ViperaError> {
     let len = slice.len();
@@ -1613,7 +1720,7 @@ impl ForwardPass for CpuBackend {
         &mut self,
         batch: &mut BatchContext<'_, '_>,
     ) -> Result<Vec<Vec<f32>>, ViperaError> {
-        self.run_batch(batch, true, false)
+        self.run_batch(batch, true, false, None)
     }
 
     fn logits_range(
@@ -1645,6 +1752,7 @@ impl ForwardPass for CpuBackend {
             },
             true,
             false,
+            None,
         );
         context.kv = kv;
         results
@@ -6092,6 +6200,31 @@ mod tests {
         assert_eq!(prefill_chunk_from(Some(3), false), 8);
         assert_eq!(prefill_chunk_from(Some(4096), true), MAX_BATCH);
         assert_eq!(prefill_chunk_from(Some(32), true), 32);
+    }
+
+    #[test]
+    fn last_hidden_row_pools_the_final_token() {
+        let scratch = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert_eq!(
+            last_hidden_row(&scratch, 2, 3).expect("three rows of two"),
+            vec![5.0, 6.0]
+        );
+        assert_eq!(
+            last_hidden_row(&scratch, 6, 1).expect("one row of six"),
+            scratch.to_vec()
+        );
+        assert!(
+            last_hidden_row(&scratch, 2, 0).is_err(),
+            "no tokens means no row"
+        );
+        assert!(
+            last_hidden_row(&scratch, 4, 3).is_err(),
+            "a row past the scratch is refused"
+        );
+        assert!(
+            last_hidden_row(&scratch, usize::MAX, 2).is_err(),
+            "an overflowing row is refused"
+        );
     }
 
     #[test]
