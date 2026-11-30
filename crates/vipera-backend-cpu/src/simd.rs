@@ -4107,7 +4107,16 @@ unsafe fn q4k_tiled_band_ymm<const N: usize>(
 /// arms, and because the switch is about arithmetic, not speed: the fused form is faster and gives
 /// different tokens.
 fn tiled_fma_enabled() -> bool {
-    std::env::var_os("VIPERA_Q4K_FMA_EPI").is_some()
+    fma_epi_from(std::env::var("VIPERA_Q4K_FMA_EPI").ok().as_deref())
+}
+
+/// The truth table behind [`tiled_fma_enabled`], split out so a test can exercise every value
+/// without setting an environment variable (which the workspace's `unsafe` policy forbids).
+fn fma_epi_from(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.trim().to_ascii_lowercase();
+        !value.is_empty() && !matches!(value.as_str(), "0" | "false" | "off" | "no")
+    })
 }
 
 /// Ceiling probe for the repacked-weight direction: replaces the 4-byte weight load inside the
@@ -11024,6 +11033,29 @@ mod q6k_repack_tests {
                 b.to_bits(),
                 "row {row} differs with the pack offset"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod q4k_fma_epi_tests {
+    use super::fma_epi_from;
+
+    #[test]
+    fn the_q4k_fma_epi_switch_parses_its_value() {
+        for off in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("0"),
+            Some("false"),
+            Some("off"),
+            Some("no"),
+        ] {
+            assert!(!fma_epi_from(off), "{off:?} must be off");
+        }
+        for on in [Some("1"), Some("true"), Some("on"), Some("yes")] {
+            assert!(fma_epi_from(on), "{on:?} must be on");
         }
     }
 }
