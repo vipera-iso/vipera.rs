@@ -942,6 +942,18 @@ impl OwnedActivation {
         }
     }
 
+    /// An activation whose accessors panic, so a test can make a worker fail before the kernel runs.
+    #[cfg(test)]
+    pub(crate) fn poisoned_for_tests() -> Self {
+        Self {
+            x: Vec::new(),
+            sums_off: 1,
+            sums_len: 0,
+            q: None,
+            tiled_a: None,
+        }
+    }
+
     /// [`OwnedActivation::new`] over a buffer that already holds `x` in its first `values` slots,
     /// finished in place: the group sums are appended and the quantiser reads the same values, so
     /// the result is `new(ty, &buffer[..values])` bit for bit without a second copy of `x`.
