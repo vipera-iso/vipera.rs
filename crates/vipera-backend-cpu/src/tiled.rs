@@ -477,7 +477,7 @@ pub(crate) fn matvec_tiled_batch<const B: usize>(
                 }
                 for slot in 0..sub_cnt {
                     for entry in 0..n_entries {
-                        acc[entry][slot] += sub_acc[entry][slot];
+                        acc[entry][sub0 + slot] += sub_acc[entry][slot];
                     }
                 }
                 sub0 += sub_cnt;
@@ -643,6 +643,56 @@ mod tests {
             for row in 0..rows {
                 let v = got[entry * rows + row];
                 assert!((v - 248.0).abs() < 1e-3, "entry {entry} row {row}: got {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_rows_past_one_microtile_use_their_own_accumulator() {
+        // 40 rows cross the 16-row sub-tile boundary twice. The sub-tile
+        // accumulator used to be added back at `acc[slot]` instead of
+        // `acc[sub0 + slot]`, zeroing/overwriting every row past the first 16.
+        let cols = 256;
+        let rows = 40;
+        let stride = crate::quant::row_bytes(GgmlType::F32, cols).expect("stride");
+        let mut data = vec![0u8; stride * rows];
+        for row in 0..rows {
+            for c in 0..cols {
+                let v = ((row * 31 + c * 7) % 13) as f32 / 13.0 - 0.5;
+                let at = row * stride + c * 4;
+                data[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let xs: Vec<Vec<f32>> = (0..8)
+            .map(|e| {
+                (0..cols)
+                    .map(|c| ((c + e * 3) % 11) as f32 / 11.0 - 0.4)
+                    .collect()
+            })
+            .collect();
+        let activations: [&[f32]; 8] = std::array::from_fn(|e| xs[e].as_slice());
+        let mut got = vec![0.0; 8 * rows];
+        matvec_tiled_batch(
+            GgmlType::F32,
+            &data,
+            stride,
+            cols,
+            rows,
+            &activations,
+            &mut got,
+        )
+        .expect("tiled f32 rows");
+        for (entry, x) in xs.iter().enumerate() {
+            for row in 0..rows {
+                let mut want_row = vec![0.0; cols];
+                crate::quant::read_row(GgmlType::F32, &data, cols, row, &mut want_row)
+                    .expect("read_row");
+                let want: f32 = want_row.iter().zip(x).map(|(w, v)| w * v).sum();
+                let g = got[entry * rows + row];
+                assert!(
+                    (g - want).abs() < 1e-3,
+                    "entry {entry} row {row}: got {g} want {want}"
+                );
             }
         }
     }
