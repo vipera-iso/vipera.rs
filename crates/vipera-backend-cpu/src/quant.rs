@@ -1089,6 +1089,11 @@ pub fn read_row(
                 }
             }
         }
+        GgmlType::Q5_0 => {
+            for (block, chunk) in blocks::<22>(bytes).iter().zip(out.as_chunks_mut::<32>().0) {
+                q5_0_block(block, chunk);
+            }
+        }
         GgmlType::Q8_0 => {
             for (block, chunk) in blocks::<34>(bytes).iter().zip(out.as_chunks_mut::<32>().0) {
                 let d = read_f16(block, 0);
@@ -3095,6 +3100,35 @@ mod tests {
             super::dot_scalar(GgmlType::Q5_0, &row, &x, &[], None).to_bits(),
             reference.to_bits()
         );
+    }
+
+    /// Q5_0 is advertised as supported: `read_row` must use the block decoder rather than falling
+    /// through to `unsupported`, and `dequantize` must read the same values row by row.
+    #[test]
+    fn q5_0_read_row_and_dequantize_round_trip_through_a_row() {
+        const COLS: usize = 64;
+        const ROWS: usize = 2;
+        let qs: [u8; 16] = std::array::from_fn(|i| ((i * 11) % 251) as u8);
+        let qh: [u8; 4] = std::array::from_fn(|i| if i % 3 == 0 { 0x00 } else { 0xff });
+        let row = |a: f32, b: f32| [pack_q5_0(&qs, &qh, a), pack_q5_0(&qs, &qh, b)].concat();
+        let data = [row(0.5, -0.25), row(1.5, -2.0)].concat();
+        assert_eq!(row_bytes(GgmlType::Q5_0, COLS).expect("stride"), 44);
+
+        let mut expected = Vec::new();
+        for block in blocks::<22>(&data) {
+            let mut values = [0.0_f32; 32];
+            super::q5_0_block(block, &mut values);
+            expected.extend(values);
+        }
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+
+        // A non-zero row index also checks that the row offset is applied.
+        let mut got = vec![0.0; COLS];
+        read_row(GgmlType::Q5_0, &data, COLS, 1, &mut got).expect("row");
+        assert_eq!(bits(&got), bits(&expected[COLS..]));
+
+        let whole = dequantize(GgmlType::Q5_0, &data, COLS, ROWS).expect("dequantize");
+        assert_eq!(bits(&whole), bits(&expected));
     }
 
     /// The 3-bit layout is order-sensitive (sequential `*y++` in the reference), so check every
