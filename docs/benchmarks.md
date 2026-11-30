@@ -6168,3 +6168,35 @@ untouched by construction: `BATCH_HEADS_BELOW = 4` never fires at the 32-row pre
 **Why it is not merged:** no gain here, and it carries no production switch — the "off" arm is
 `#[cfg(test)]` only, so the repo's fallback rule (`vipera-perf-loop` §1.3) has no exit. Branch kept
 for the record; nothing in the tree's defaults changed.
+
+## Decode attention at B=1 takes the tile and one thread — 2026-11-30
+
+Not a change, a reading, after importing the attention-tile patch made the decode numbers not add up.
+Qwen2.5-1.5B Q4_K_M, i5-11300H, 8 logical CPUs, `VIPERA_PROFILE_STEP=1`, 4096-token prompt,
+ctx 8192, first decode step (`this pass`):
+
+| threads | attention | step |
+|---:|---:|---:|
+| 1 | 55.9 / 57.2 ms | 145.3 / 147.8 |
+| 8 | 61.2 / 63.0 | 93.2 / 96.5 |
+
+Attention does not move with `VIPERA_THREADS`: **decode attention is single-threaded here**, and the
+8-thread `step` gain is all matvec. The cause is the dispatch, not a lost thread: a decode pass is
+one entry, `attend_runs` finds one run, and hands it `workers = max_threads().min(1.div_ceil(QBLOCK))`
+= 1 (`model.rs`, `attend_runs`). The tile kernel it then runs splits its KV walk by *entries*, so with
+one entry there is nothing to split. `VIPERA_ATTN_GEMM=0` (per-entry path, `attention_streaming_heads`,
+which splits by *heads*) with the same prompt:
+
+| ctx | tile (default) | per-entry | attention | step |
+|---:|---:|---:|---:|---:|
+| 1024 | 15.5 / 16.4 ms | 3.4 / 3.8 | −77% | 44.2 → 34.5 (−22%) |
+| 4096 | 61.2 / 63.0 | 8.2 / 8.6 | −86% | 94.9 → 37.9 (−60%) |
+
+40 greedy tokens at 4096 are the same text on both paths, but the two softmax orders are not
+bit-identical (CONSTRAINTS §Rejected, 2026-11-28 row), so this is a numeric-policy decision, not a
+free swap. **Nothing changed in the tree.**
+
+Why the harness that came with the patch read lower than the engine: `decode_tile_vs_serial_at_depth`
+calls `attend_rows_shared` 488 times over the same 4 MB of KV and keeps the best of five, so it
+measures a hot loop; the engine walks the same KV once per layer, cold. Same kernel, 1.36 vs
+2.2 ms/layer. The harness' *ratios* still held — its serial arm is the same one measured above.
