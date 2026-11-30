@@ -188,4 +188,24 @@ mod tests {
         assert_eq!(Value::I32(-1).as_u64(), None);
         assert_eq!(Value::F32(1.0).as_u64(), None);
     }
+
+    #[test]
+    fn array_count_beyond_the_limit_is_rejected() {
+        // element type 0 (u8), count = MAX_ALLOCATION + 1, no element bytes
+        let mut bytes = 0u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(MAX_ALLOCATION + 1).to_le_bytes());
+        let mut r = Reader::new(&bytes);
+        let err = read_value(&mut r, 9, 0).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn truncated_array_is_an_error_not_a_panic() {
+        // element type 0 (u8), count = MAX_ALLOCATION, but no element bytes follow
+        let mut bytes = 0u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&MAX_ALLOCATION.to_le_bytes());
+        let mut r = Reader::new(&bytes);
+        let err = read_value(&mut r, 9, 0).unwrap_err();
+        assert!(err.to_string().contains("unexpected end of file"), "{err}");
+    }
 }

@@ -17,8 +17,7 @@
 //! connection loop, auth and metrics.
 //!
 //! What Phase 1 does not do, stated here rather than implied: request bodies must be `Content-Length`
-//! framed (chunked bodies are refused with `invalid_request`), and a client that disconnects
-//! mid-stream still lets the current turn finish before the connection is dropped. Requests carry a per-key (or, without a key, per peer) budget of 600 a
+//! framed (chunked bodies are refused with `invalid_request`). Requests carry a per-key (or, without a key, per peer) budget of 600 a
 //! minute by default (`429` + `Retry-After` when exceeded); `--rate-limit N` changes the budget and
 //! `--rate-limit 0` turns it off. Without a key every `authorization` value is caller-chosen, so it
 //! cannot name a client. At most [`MAX_CONNECTIONS`] connections are served at once; past that the
@@ -55,8 +54,9 @@ use crate::tls::TlsSource;
 
 pub use crate::tls::tls_config;
 
-/// Connections that may be open at once. Each one owns a thread and up to [`MAX_BODY_BYTES`], so this
-/// is a memory bound rather than a concurrency target.
+/// Connections that may be open at once. Each one owns a thread and up to [`MAX_BODY_BYTES`] raw
+/// plus a parsed tree bounded by `json::MAX_NODES`, so this is a memory bound rather than a
+/// concurrency target.
 const MAX_CONNECTIONS: usize = 64;
 
 /// Bytes kept free beyond the model file when deciding whether it can be read into memory at all.
@@ -660,6 +660,17 @@ impl Served {
     }
 }
 
+/// Per-turn event queue bound. A streaming handler that stops draining (a slow or vanished client
+/// blocked in a socket write) fills it; `try_send` then cancels the turn instead of queueing
+/// tokens without limit. Non-streaming routes are fed no tokens, so one slot suffices for them.
+pub(crate) const EVENT_QUEUE_CAPACITY: usize = 64;
+
+/// One registered turn: where its events go, and whether it wants per-token events.
+struct Route {
+    sender: mpsc::SyncSender<Event>,
+    streaming: bool,
+}
+
 /// What a handler receives from the scheduler: one token, the end of its turn, or a failure.
 pub(crate) enum Event {
     Token {
@@ -678,7 +689,7 @@ pub(crate) enum Event {
 /// own channel; the scheduler batches whatever is queued into one forward pass and posts each token
 /// to the handler that owns it.
 pub(crate) struct Router {
-    routes: Mutex<HashMap<u64, mpsc::Sender<Event>>>,
+    routes: Mutex<HashMap<u64, Route>>,
     /// Whether a turn was queued since the scheduler last looked.
     pending: Mutex<bool>,
     wake: Condvar,
@@ -710,10 +721,12 @@ impl Router {
     }
 
     /// Point `sequence`'s tokens at `sender`. Called before the turn is queued, so a step can never
-    /// draw a token for a sequence nobody is listening to.
-    pub(crate) fn register(&self, sequence: u64, sender: mpsc::Sender<Event>) {
+    /// draw a token for a sequence nobody is listening to. `streaming` routes also receive every
+    /// `Event::Token`; non-streaming routes only need the terminal event, so they are not fed
+    /// tokens that would fill a bounded queue.
+    pub(crate) fn register(&self, sequence: u64, sender: mpsc::SyncSender<Event>, streaming: bool) {
         if let Ok(mut routes) = self.routes.lock() {
-            routes.insert(sequence, sender);
+            routes.insert(sequence, Route { sender, streaming });
         }
     }
 
@@ -749,33 +762,57 @@ impl Router {
     }
 
     /// Post the step's tokens and finished turns to their handlers. A finished turn's route is
-    /// removed here, because nothing more will arrive for it.
-    fn dispatch(&self, report: StepReport, eos: &[u32]) {
+    /// removed here, because nothing more will arrive for it. Returns the sequences to cancel on
+    /// the engine: a route whose bounded queue is full (the handler is not draining: slow or gone
+    /// client) or whose handler has dropped its receiver. The caller cancels them once the engine
+    /// lock is free; cancelling is idempotent, and a handler seeing its route vanish treats it as
+    /// gone.
+    fn dispatch(&self, report: StepReport, eos: &[u32]) -> Vec<u64> {
+        let mut cancel = Vec::new();
         let Ok(mut routes) = self.routes.lock() else {
-            return;
+            return cancel;
         };
         for step in report.tokens {
             if eos.contains(&step.token) {
                 continue;
             }
-            if let Some(sender) = routes.get(&step.sequence) {
-                let _ = sender.send(Event::Token {
+            // `try_send` + cancel-on-full: backpressure stops the scheduler queueing tokens for a
+            // handler that is not keeping up, instead of growing memory and generation work.
+            let sender = routes
+                .get(&step.sequence)
+                .filter(|route| route.streaming)
+                .map(|route| route.sender.clone());
+            if let Some(sender) = sender {
+                let event = Event::Token {
                     token: step.token,
                     logprob: step.logprob,
                     top_logprobs: step.top_logprobs,
-                });
+                };
+                if sender.try_send(event).is_err() {
+                    routes.remove(&step.sequence);
+                    cancel.push(step.sequence);
+                }
             }
         }
         for generation in report.finished {
-            if let Some(sender) = routes.remove(&generation.sequence_id) {
-                let _ = sender.send(Event::Finished(Box::new(generation)));
+            let sequence = generation.sequence_id;
+            if let Some(route) = routes.remove(&sequence)
+                && route
+                    .sender
+                    .try_send(Event::Finished(Box::new(generation)))
+                    .is_err()
+            {
+                cancel.push(sequence);
             }
         }
         for (sequence, message) in report.failed {
-            if let Some(sender) = routes.remove(&sequence) {
-                let _ = sender.send(Event::Failed(message));
+            if let Some(route) = routes.remove(&sequence)
+                && route.sender.try_send(Event::Failed(message)).is_err()
+            {
+                cancel.push(sequence);
             }
         }
+        cancel
     }
 
     /// Fail every waiting handler: a step that returned an error left no tokens to hand out.
@@ -783,8 +820,8 @@ impl Router {
         let Ok(mut routes) = self.routes.lock() else {
             return;
         };
-        for (_, sender) in routes.drain() {
-            let _ = sender.send(Event::Failed(message.to_owned()));
+        for (_, route) in routes.drain() {
+            let _ = route.sender.try_send(Event::Failed(message.to_owned()));
         }
     }
 }
@@ -822,7 +859,21 @@ fn schedule(engine: Arc<Mutex<Engine<CpuBackend>>>, router: Arc<Router>, eos: Ve
                 engine.step()
             };
             match report {
-                Ok(report) => router.dispatch(report, &eos),
+                Ok(report) => {
+                    let cancel = router.dispatch(report, &eos);
+                    if !cancel.is_empty() {
+                        // The engine lock was released for `dispatch`; cancel backpressured or
+                        // vanished turns at a step boundary. `cancel` is idempotent, so a handler
+                        // already unwinding on the same sequence is harmless.
+                        let mut engine = match engine.lock() {
+                            Ok(engine) => engine,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        for sequence in cancel {
+                            let _ = engine.cancel(sequence);
+                        }
+                    }
+                }
                 // The failed pass took its entries with it; the handlers still waiting are told, and
                 // the scheduler goes back to sleep until new work arrives.
                 Err(error) => {
@@ -1227,6 +1278,64 @@ mod tests {
             limiter
                 .allow_at("alice", start + std::time::Duration::from_secs(61))
                 .is_ok()
+        );
+    }
+
+    fn token_step(sequence: u64) -> vipera_runtime::engine::StepToken {
+        vipera_runtime::engine::StepToken {
+            sequence,
+            token: 5,
+            logprob: None,
+            top_logprobs: Vec::new(),
+        }
+    }
+
+    fn empty_report(tokens: Vec<vipera_runtime::engine::StepToken>) -> StepReport {
+        StepReport {
+            tokens,
+            finished: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_full_streaming_queue_cancels_the_turn_on_full() {
+        // Bounded queue + `try_send`: a handler that is not draining does not grow memory; the
+        // scheduler drops the route and is told to cancel the sequence.
+        let router = Router::new();
+        let (sender, _receiver) = mpsc::sync_channel::<Event>(1);
+        router.register(7, sender.clone(), true);
+        sender
+            .try_send(Event::Failed("filler".to_owned()))
+            .expect("fill");
+        let cancel = router.dispatch(empty_report(vec![token_step(7)]), &[]);
+        assert_eq!(cancel, vec![7], "a full queue cancels the turn");
+        assert!(
+            router.routes.lock().expect("routes").is_empty(),
+            "route dropped"
+        );
+    }
+
+    #[test]
+    fn non_streaming_routes_are_not_fed_tokens() {
+        // A non-streaming handler reads only the terminal event; per-token sends would fill a
+        // bounded queue and cancel every long turn.
+        let router = Router::new();
+        let (sender, receiver) = mpsc::sync_channel::<Event>(EVENT_QUEUE_CAPACITY);
+        router.register(9, sender, false);
+        let steps: Vec<_> = (0..EVENT_QUEUE_CAPACITY + 4)
+            .map(|_| token_step(9))
+            .collect();
+        let cancel = router.dispatch(empty_report(steps), &[]);
+        assert!(cancel.is_empty(), "no tokens, no cancel-on-full");
+        assert!(
+            receiver.try_recv().is_err(),
+            "nothing queued for a non-streaming route"
+        );
+        assert_eq!(
+            router.routes.lock().expect("routes").len(),
+            1,
+            "route intact"
         );
     }
 

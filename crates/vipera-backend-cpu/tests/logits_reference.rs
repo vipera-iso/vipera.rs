@@ -13,7 +13,7 @@
 //! scripts/logits-dump.sh "$VIPERA_TEST_MODEL" 16 12095 13 3555 374 279 6722 315 9856 30 \
 //!     > crates/vipera-backend-cpu/tests/data/qwen3-logits.json
 //! VIPERA_TEST_MODEL=$HOME/.vipera/models/hermes4-14b-q4km.gguf \
-//!   cargo test -p vipera-backend-cpu --release --test logits_reference -- --ignored --nocapture
+//!   cargo test -p vipera-backend-cpu --release --test logits_reference --nocapture
 //! ```
 //!
 //! Both sides load the same GGUF, so the only difference left is arithmetic: this backend sums the
@@ -46,8 +46,27 @@ const LOGIT_TOLERANCE: f32 = 0.3;
 const SCALED_LOGIT_TOLERANCE: f32 = 0.75;
 
 fn model_path() -> Option<PathBuf> {
-    let path = std::env::var_os("VIPERA_TEST_MODEL").map(PathBuf::from)?;
-    path.exists().then_some(path)
+    let found = std::env::var_os("VIPERA_TEST_MODEL")
+        .map(PathBuf::from)
+        .filter(|path| path.exists());
+    if found.is_none() && require_model() {
+        panic!(
+            "VIPERA_REQUIRE_MODEL is set but no model was found; set VIPERA_TEST_MODEL to a GGUF"
+        );
+    }
+    found
+}
+
+/// CI sets `VIPERA_REQUIRE_MODEL=1`: a missing model is a failure, not a printed skip. Unset,
+/// empty, `0`, `false`, `no` or `off` keeps the local printed-skip behavior.
+fn require_model() -> bool {
+    match std::env::var("VIPERA_REQUIRE_MODEL") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        ),
+        Err(_) => false,
+    }
 }
 
 fn reference_path() -> PathBuf {
@@ -108,7 +127,6 @@ fn reference_arch(text: &str) -> String {
 }
 
 #[test]
-#[ignore = "needs a qwen3 GGUF and a reference run of llama.cpp on it"]
 fn qwen3_logits_match_the_reference_run() {
     let Some(path) = model_path() else {
         eprintln!("skipped: no model; set VIPERA_TEST_MODEL to a qwen3 GGUF");
@@ -132,10 +150,9 @@ fn qwen3_logits_match_the_reference_run() {
 /// scripts/logits-dump.sh /tmp/qwen2.5-1.5b-yarn.gguf $(python3 -c 'print(" ".join(map(str, IDS)))') \
 ///     > /tmp/yarn-logits.json
 /// VIPERA_TEST_MODEL=/tmp/qwen2.5-1.5b-yarn.gguf VIPERA_REFERENCE_LOGITS=/tmp/yarn-logits.json \
-///   cargo test -p vipera-backend-cpu --release --test logits_reference -- --ignored scaled --nocapture
+///   cargo test -p vipera-backend-cpu --release --test logits_reference scaled --nocapture
 /// ```
 #[test]
-#[ignore = "needs a scaled GGUF and a reference run of llama.cpp on it"]
 fn scaled_model_logits_match_the_reference_run() {
     let Some(path) = model_path() else {
         eprintln!("skipped: no model; set VIPERA_TEST_MODEL to the scaled GGUF");

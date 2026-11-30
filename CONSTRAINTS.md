@@ -166,6 +166,8 @@ cargo test --workspace --locked
 cargo test -p vipera-server --features acme --locked
 # The two measurement tests that assert (EXC-004). Release because a debug build cannot time them.
 cargo test -p vipera-backend-cpu --release --locked --test prefix_cache --test alignment_probe -- --ignored
+# Q3_K band drift vs the checked-in scripts/q3k-band-baseline.txt; skips without a model / on another host.
+scripts/q3k-band-drift.sh
 cargo test -p vipera-backend-gpu --locked
 ```
 
@@ -173,8 +175,10 @@ The commands above are the canonical definition of "green". If `CONSTRAINTS.md` 
 
 ### Before a tagged release
 
-One more check, outside the gate because it cannot run on CI: it needs a model and the machine the
-baseline was taken on.
+The Q3_K band drift check runs in the `measure` stage (`scripts/gate.sh measure`; the command is in
+the list above), against the checked-in baseline `scripts/q3k-band-baseline.txt`. It needs a model
+and the one labeled host to measure anything; everywhere else it prints why it is skipping and
+passes. Run the same check by hand with:
 
 ```bash
 scripts/q3k-band-drift.sh    # one 128-token chunk, other_dot against scripts/q3k-band-baseline.txt
@@ -182,7 +186,10 @@ scripts/q3k-band-drift.sh    # one 128-token chunk, other_dot against scripts/q3
 
 The Q3_K band is the largest single phase of a prompt chunk (45% of a late one, 69% of the first), and
 its absolute cost per chunk is flat with depth, so one chunk sees a regression. The script fails above
-8% — the measured noise floor: back-to-back runs agree to 0.04%, a run taken under load reads +5.6% —
-and skips rather than fails on another host or model, because absolute milliseconds do not travel. If a
-release is *meant* to move that number, update the baseline in the same commit and say why in the
-message; `docs/benchmarks.md`, "Q3_K at real depths", records what the phases should look like.
+8% — the measured noise floor: back-to-back runs agree to 0.04%, a run taken under load reads +5.6%.
+**One host, labeled:** the baseline names exactly one machine in `# host:`, plus `# model:` and
+`# taken:`, and reports which host it ran on; absolute milliseconds do not travel, so on another
+host or model (or with no model) the script skips rather than fails. No second host is required —
+labeling the one host is the contract. If a release is *meant* to move that number, update the
+baseline in the same commit and say why in the message; `docs/benchmarks.md`, "Q3_K at real depths",
+records what the phases should look like.

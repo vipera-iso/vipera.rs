@@ -13,6 +13,18 @@ use std::fmt::Write as _;
 /// The deepest nesting accepted; enough for any chat request, shallow enough to be safe.
 const MAX_DEPTH: usize = 64;
 
+/// The most entries one array or object may hold; a longer one is rejected, not truncated.
+///
+/// Without this, a small body of `0,` pairs (or empty `[]`s) would build one heap-allocated
+/// [`Json`] per pair: an 8 MiB body would expand to roughly 130 MB of tree.
+const MAX_CONTAINER_LEN: usize = 65_536;
+
+/// The most values one document may contain in total; past it the parse fails.
+///
+/// Per-container caps alone do not bound the tree: many small arrays nest inside one another.
+/// A node costs at least two input bytes, so without this cap an 8 MiB body could still amplify.
+const MAX_NODES: usize = 100_000;
+
 /// One JSON value, as parsed from a request body.
 ///
 /// Objects keep their entries in document order and allow duplicate keys; [`Json::get`] returns the
@@ -41,6 +53,7 @@ impl Json {
             text,
             bytes: text.as_bytes(),
             at: 0,
+            nodes: 0,
         };
         parser.skip_whitespace();
         let value = parser.value(0)?;
@@ -133,6 +146,8 @@ struct Parser<'a> {
     text: &'a str,
     bytes: &'a [u8],
     at: usize,
+    /// Values produced so far in this document; the whole tree is bounded by [`MAX_NODES`].
+    nodes: usize,
 }
 
 impl Parser<'_> {
@@ -172,6 +187,10 @@ impl Parser<'_> {
         if depth > MAX_DEPTH {
             return Err(format!("nesting deeper than {MAX_DEPTH} levels"));
         }
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err(format!("more than {MAX_NODES} JSON values in one document"));
+        }
         match self.peek() {
             None => Err("unexpected end of input".to_owned()),
             Some(b't') => self.literal("true", Json::Bool(true)),
@@ -196,6 +215,9 @@ impl Parser<'_> {
         loop {
             self.skip_whitespace();
             items.push(self.value(depth + 1)?);
+            if items.len() > MAX_CONTAINER_LEN {
+                return Err(format!("array longer than {MAX_CONTAINER_LEN} entries"));
+            }
             self.skip_whitespace();
             match self.peek() {
                 Some(b',') => self.at += 1,
@@ -224,6 +246,9 @@ impl Parser<'_> {
             self.skip_whitespace();
             let value = self.value(depth + 1)?;
             entries.push((key, value));
+            if entries.len() > MAX_CONTAINER_LEN {
+                return Err(format!("object longer than {MAX_CONTAINER_LEN} entries"));
+            }
             self.skip_whitespace();
             match self.peek() {
                 Some(b',') => self.at += 1,
@@ -477,5 +502,58 @@ mod tests {
         assert_eq!(value.get("a").and_then(Json::as_u32), None);
         assert_eq!(value.get("b").and_then(Json::as_u32), None);
         assert_eq!(value.get("c").and_then(Json::as_u32), Some(3));
+    }
+
+    #[test]
+    fn an_array_longer_than_the_cap_is_rejected() {
+        let body = format!("[{}]", vec!["0"; MAX_CONTAINER_LEN + 1].join(","));
+        let error = Json::parse(&body).expect_err("over-long array");
+        assert!(error.contains("array longer"), "{error}");
+        let ok = format!("[{}]", vec!["0"; MAX_CONTAINER_LEN].join(","));
+        assert!(
+            Json::parse(&ok).is_ok(),
+            "a maximal single array still parses"
+        );
+    }
+
+    #[test]
+    fn an_object_longer_than_the_cap_is_rejected() {
+        let entries: Vec<String> = (0..=MAX_CONTAINER_LEN)
+            .map(|i| format!("\"k{i}\":0"))
+            .collect();
+        let body = format!("{{{}}}", entries.join(","));
+        let error = Json::parse(&body).expect_err("over-long object");
+        assert!(error.contains("object longer"), "{error}");
+    }
+
+    #[test]
+    fn the_total_node_cap_bounds_the_whole_tree() {
+        // Each inner array is short, but there are too many of them in total.
+        let inner = vec!["[0]"; MAX_NODES / 2 + 1].join(",");
+        let body = format!("[{inner}]");
+        let error = Json::parse(&body).expect_err("too many nodes");
+        assert!(error.contains("JSON values"), "{error}");
+    }
+
+    #[test]
+    fn an_8_mb_payload_cannot_expand_to_130_mb_heap() {
+        // Smallest possible elements: `[0,0,...]`. An 8 MiB body holds ~4M `0`s, which without
+        // caps would become ~4M 32-byte `Json` values (~130 MB); the parser must reject instead.
+        let target = 8 * 1024 * 1024;
+        let mut body = String::with_capacity(target);
+        body.push('[');
+        body.push_str(&"0,".repeat(target / 2 - 1)); // `0,` pairs; `[`+elements+`,` then `]`
+        body.pop(); // drop the trailing comma
+        body.push(']');
+        while body.len() < target {
+            body.push(' '); // trailing whitespace keeps the JSON valid
+        }
+        assert_eq!(body.len(), target);
+        assert!(
+            Json::parse(&body).is_err(),
+            "an 8 MiB payload must be rejected"
+        );
+        // The bound that makes rejection sufficient: a full tree is at most MAX_NODES values.
+        assert!(std::mem::size_of::<Json>() * MAX_NODES < 130 * 1024 * 1024);
     }
 }

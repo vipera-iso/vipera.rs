@@ -7,9 +7,11 @@
 # `other_dot` (Q3_K + Q5_K) milliseconds for the first chunk, not a throughput ratio, because a ratio
 # against a decoder or a second arm would not notice both halves getting slower.
 #
-# It is a same-machine check: the baseline records the CPU it was taken on, and on anything else the
-# script prints why it is skipping instead of failing. Run it before a release, or after a change to
-# Q3_K, and update the baseline deliberately when the new number is the intended one.
+# It is a same-machine check: the baseline records exactly one host (`# host:`), the model and the
+# date it was taken, and on anything else — no model, another CPU, another model — the script prints
+# why it is skipping instead of failing, because absolute milliseconds do not travel. One labeled
+# host is the whole contract; no second host is required. It runs in `scripts/gate.sh measure` (and
+# can be run by hand); update the baseline deliberately when the new number is the intended one.
 #
 #   scripts/q3k-band-drift.sh                 # compare against scripts/q3k-band-baseline.txt
 #   VIPERA_DRIFT_TOLERANCE=4 ...              # tighter than the default 8%
@@ -36,7 +38,7 @@ base_chunk="$(read_field chunk_ms)"
 base_host="$(sed -n 's/^# host: //p' "$baseline" | head -1)"
 base_model="$(sed -n 's/^# model: //p' "$baseline" | head -1)"
 
-host="$(lscpu | sed -n 's/^Model name: *//p' | head -1)"
+host="$( { lscpu 2>/dev/null || true; } | sed -n 's/^Model name: *//p' | head -1 )"
 if [[ "$host" != "$base_host" ]]; then
     echo "skip: baseline was taken on '$base_host', this machine is '$host'" >&2
     exit 0
@@ -68,12 +70,12 @@ other="$(sed -E 's/.*other_dot ([0-9.]+)ms.*/\1/' <<<"$line")"
 chunk="$(sed -E 's/^PROFILEPASS chunk [0-9]+ ([0-9.]+) ms:.*/\1/' <<<"$line")"
 
 awk -v new="$other" -v base="$base_other" -v tol="$tolerance" \
-    -v chunk="$chunk" -v base_chunk="$base_chunk" 'BEGIN {
+    -v chunk="$chunk" -v base_chunk="$base_chunk" -v host="$host" 'BEGIN {
     drift = (new - base) / base * 100
     drift_abs = drift < 0 ? -drift : drift
     chunk_drift = (chunk - base_chunk) / base_chunk * 100
-    printf "other_dot %.0f ms vs baseline %.0f ms (%+.1f%%), chunk %.0f ms vs %.0f ms (%+.1f%%), tolerance %.0f%%\n",
-        new, base, drift, chunk, base_chunk, chunk_drift, tol
+    printf "other_dot %.0f ms vs baseline %.0f ms (%+.1f%%), chunk %.0f ms vs %.0f ms (%+.1f%%), tolerance %.0f%% on host %s\n",
+        new, base, drift, chunk, base_chunk, chunk_drift, tol, host
     if (drift_abs > tol) {
         printf "DRIFT FAIL: the Q3_K band moved %.1f%% against %s\n", drift, "scripts/q3k-band-baseline.txt"
         exit 1

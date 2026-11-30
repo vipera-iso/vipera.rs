@@ -3684,6 +3684,9 @@ pub fn vnni512_available() -> bool {
 /// chunk (`docs/benchmarks.md`, 2026-11-22).
 pub(crate) struct SharedTile {
     act: std::cell::UnsafeCell<Vec<i8>>,
+    /// Data pointer of `act`, cached at construction; `act` is never structurally mutated afterwards.
+    /// Shared writes go through this raw pointer only, never through `&mut Vec<i8>` / `&mut [i8]`.
+    ptr: *mut i8,
     blocks: usize,
     halves: usize,
     /// The prefix of `act` this product needs; the buffer itself may be a reused larger one.
@@ -3693,6 +3696,8 @@ pub(crate) struct SharedTile {
 // SAFETY: `fill_entries` is called only with the disjoint entry ranges of one `prepare`, and
 // `bytes` is read only after that prepare has joined every worker.
 unsafe impl Sync for SharedTile {}
+// SAFETY: same disjoint-write/join-before-read contract; ownership of the buffer moves with `self`.
+unsafe impl Send for SharedTile {}
 
 impl SharedTile {
     fn needed(blocks: usize, halves: usize) -> usize {
@@ -3701,8 +3706,11 @@ impl SharedTile {
 
     pub(crate) fn new(blocks: usize, halves: usize) -> Self {
         let len = Self::needed(blocks, halves);
+        let mut act = vec![0_i8; len];
+        let ptr = act.as_mut_ptr();
         Self {
-            act: std::cell::UnsafeCell::new(vec![0_i8; len]),
+            act: std::cell::UnsafeCell::new(act),
+            ptr,
             blocks,
             halves,
             len,
@@ -3717,8 +3725,10 @@ impl SharedTile {
         if buffer.len() < len {
             buffer.resize(len, 0);
         }
+        let ptr = buffer.as_mut_ptr();
         Self {
             act: std::cell::UnsafeCell::new(buffer),
+            ptr,
             blocks,
             halves,
             len,
@@ -3743,8 +3753,7 @@ impl SharedTile {
     /// Concurrent calls must cover disjoint entries: every entry owns its own `col` slot, so two
     /// calls that touch different entries never write the same byte.
     pub(crate) fn fill_entries(&self, first_entry: usize, q: &[&[i8]]) {
-        // SAFETY: disjoint columns per the contract above; no reader runs until `prepare` joins.
-        let act = unsafe { &mut *self.act.get() };
+        let act = self.ptr;
         for (offset, chunk_all) in q.iter().enumerate() {
             let entry = first_entry + offset;
             let half = entry / 16;
@@ -3753,7 +3762,16 @@ impl SharedTile {
                 let chunk = &chunk_all[b * 256..b * 256 + 256];
                 let base = (b * self.halves + half) * 64 * 16 * 4;
                 for grp in 0..64 {
-                    act[base + grp * 64 + col * 4..][..4].copy_from_slice(&chunk[grp * 4..][..4]);
+                    // SAFETY: `act` points at `needed` valid bytes; `base + grp*64 + col*4 + 4 <= needed`.
+                    // Disjoint columns per the contract above, no reader runs until `prepare` joins,
+                    // no `&mut Vec` / `&mut [i8]` is constructed; `chunk` does not overlap `act`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            chunk[grp * 4..].as_ptr(),
+                            act.add(base + grp * 64 + col * 4),
+                            4,
+                        );
+                    }
                 }
             }
         }
