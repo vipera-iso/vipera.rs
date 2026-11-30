@@ -486,7 +486,7 @@ impl BatchScratch {
             q: vec![0.0; MAX_BATCH * query],
             k: vec![0.0; MAX_BATCH * kv],
             v: vec![0.0; MAX_BATCH * kv],
-            attn: vec![0.0; MAX_BATCH * config.hidden],
+            attn: vec![0.0; MAX_BATCH * query],
             gate: vec![0.0; MAX_BATCH * config.ffn].into(),
             up: vec![0.0; MAX_BATCH * config.ffn],
             logits: vec![0.0; config.vocab],
@@ -689,7 +689,7 @@ impl CpuBackend {
             q: vec![0.0; config.heads * config.head_dim],
             k: vec![0.0; config.kv_heads * config.head_dim],
             v: vec![0.0; config.kv_heads * config.head_dim],
-            attn: vec![0.0; config.hidden],
+            attn: vec![0.0; config.heads * config.head_dim],
             gate: vec![0.0; config.ffn],
             up: vec![0.0; config.ffn],
             attn_scratch: AttnScratch::default(),
@@ -1332,7 +1332,7 @@ impl CpuBackend {
                     index,
                     shape,
                     &mut batch.attn_scratch,
-                    &mut batch.attn[..B * hidden],
+                    &mut batch.attn[..B * query],
                 )?;
                 crate::profile::note(crate::profile::Phase::Attention, at);
 
@@ -1340,7 +1340,7 @@ impl CpuBackend {
                     &pool,
                     file,
                     weights.q4k8(layer.wo.start),
-                    &rows::<B>(&batch.attn, hidden),
+                    &rows::<B>(&batch.attn, query),
                     &Fusion::None,
                     &mut batch.h[..B * hidden],
                 )?;
@@ -7934,6 +7934,34 @@ mod tests {
                 "q8_0 KV changed {original} into {stored}"
             );
         }
+    }
+
+    #[test]
+    fn the_attention_scratch_is_sized_by_the_query_width_not_hidden() {
+        // Qwen3-style shapes: `attention.key_length` (128) is wider than `hidden / heads` (64), so
+        // the per-head outputs are 16 * 128 = 2048 values over a 1024-wide residual. Sizing these
+        // buffers by `hidden` panics once attention writes past the first 1024.
+        let config = ModelConfig {
+            layers: 1,
+            hidden: 1024,
+            heads: 16,
+            kv_heads: 8,
+            head_dim: 128,
+            ffn: 64,
+            vocab: 8,
+            rms_eps: 1e-6,
+            rope_base: 10_000.0,
+            rope_scaling: RopeScaling::NONE,
+            rope_layout: RopeLayout::NeoX,
+        };
+        let query = config.heads * config.head_dim;
+        let scratch = BatchScratch::new(config);
+        assert_eq!(scratch.q.len(), MAX_BATCH * query);
+        assert_eq!(scratch.attn.len(), MAX_BATCH * query);
+        assert!(
+            scratch.attn.len() > MAX_BATCH * config.hidden,
+            "the test shape has to expose the old `hidden` sizing"
+        );
     }
 
     #[test]
