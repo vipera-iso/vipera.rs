@@ -6130,3 +6130,41 @@ was already at 76% of a peak that only a register-only loop reaches.
 band. IK-2 bundled a `qs` 4-row interleave with a fixed-shift scale decode, and its own B5 blamed
 the 45 `vpextrd`; the `qs` sharing half was never measured on its own. That is the next candidate,
 and it needs a no-op probe first (`bench_q4k_schedule_probe`-style) under the usual 3% rule.
+
+## Attention tile "cheaper per row" (imported patch) — no gain on this machine — 2026-11-30
+
+Patch delivered from another agent (`vipera-attention-tile.patch`, code hunks only; its README row and
+ledger section were **not** taken). Branch `perf/attn-tile-rows` from `6bfea5a`, one commit. Changes
+`model.rs` + `simd.rs`: for a tile narrower than four query rows it stacks one KV head's query heads
+into one GEMM (`BATCH_HEADS_BELOW = 4`), decodes V with AVX-512 and K through a 16x16 register
+transpose, and uses a vector softmax max. `cargo build --release`, `cargo fmt --check` and
+`cargo clippy -D warnings` clean; `cargo test -p vipera-backend-cpu --release --lib` **149 passed**
+(the four new bit-exactness tests included: batched-group GEMM = per-head, transposed K decode = the
+strided store, `gemm` = the fused chain, `max_of` = the scalar fold).
+
+**The claim was measured against the wrong baseline.** The patch reports "decode row 3.0–3.4x
+faster"; on this box that is `tile-batched / tile-per-head`, and the **serial** path was already
+faster than either. `decode_tile_vs_serial_at_depth`, i5-11300H, 8 threads pinned:
+
+| history | tile batched | tile per-head | serial | batched vs serial |
+|---:|---:|---:|---:|---:|
+| 1024 | 4.8 ms/token | 9.1 | 4.3 | +12% slower |
+| 4096 | 20.5 | 38.0 | 18.8 | +9% slower |
+| 8192 | 45.5 | 81.0 | 42.6 | +7% slower |
+| 32768 | 197.9 | 338.7 | 185.3 | +7% slower |
+
+**In the engine it is noise.** 4096-token prompt, ctx 8192, 8T pinned, `VIPERA_PROFILE_STEP=1`,
+first decode step (attention is 65% of it):
+
+| build | step | attention |
+|---|---:|---:|
+| unpatched `6bfea5a` | 94.6 / 95.0 ms | 63.2 / 63.7 ms |
+| patch | 95.3 / 96.7 ms | 61.8 / 64.7 ms |
+
+The harness' per-layer figure (0.73 ms) is 3x below what the engine spends on attention at 4096
+(~2.25 ms/layer), so its ratios never modelled this path and were never going to transfer. Prefill is
+untouched by construction: `BATCH_HEADS_BELOW = 4` never fires at the 32-row prefill tile.
+
+**Why it is not merged:** no gain here, and it carries no production switch — the "off" arm is
+`#[cfg(test)]` only, so the repo's fallback rule (`vipera-perf-loop` §1.3) has no exit. Branch kept
+for the record; nothing in the tree's defaults changed.
