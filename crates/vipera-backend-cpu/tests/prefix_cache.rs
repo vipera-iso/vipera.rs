@@ -1,9 +1,10 @@
 //! What a repeated prompt costs: two requests that share a prompt, one engine with the prefix
 //! cache on and one with it off.
 //!
-//! Both tests assert — a copied prefix must produce the tokens a computed prefix produces, for every
-//! KV type — so they are not skipped for being measurements. They are `#[ignore]`d only because a
-//! debug build cannot prefill 480 tokens in a usable time: the gate runs them in release with
+//! These tests assert that a copied prefix produces the tokens a computed prefix produces for
+//! every KV type, and that `set_prefix_cache` changes behavior, so they are not skipped for being
+//! measurements. They are `#[ignore]`d only because a debug build cannot prefill 480 tokens in a
+//! usable time: the gate runs them in release with
 //! `--ignored`, and without a model they print the reason and return — unless
 //! `VIPERA_REQUIRE_MODEL` is set, when a missing model is a hard failure — the way the other
 //! model-dependent tests here do. With a model, the printed time and `processed` columns show the
@@ -127,25 +128,39 @@ fn prefix_cache_reuses_a_shared_prompt() {
     let tail = [11u32, 22, 33, 44];
 
     let mut produced = Vec::new();
+    let mut quick = Vec::new();
     for cache in [false, true] {
         let mut engine = engine(&path, cache, KvCacheType::F16);
         // Request one seeds the KV (parked when the cache is on); its time is not measured.
         request(&mut engine, &shared, &[500, 501, 502, 503], 1);
         // One generated token keeps the measurement to the prompt pass plus a single decode.
-        let quick = request(&mut engine, &shared, &tail, 1);
+        let measured = request(&mut engine, &shared, &tail, 1);
         println!(
             "prefix cache {:<3}: {:>8.1} ms, processed {:>4} tokens, reused {:>4}",
             if cache { "on" } else { "off" },
-            quick.ms,
-            quick.processed,
-            quick.reused,
+            measured.ms,
+            measured.processed,
+            measured.reused,
         );
+        assert_eq!(
+            measured.reused,
+            if cache { shared.len() } else { 0 },
+            "prefix cache {}: the repeated prompt must reuse exactly the shared prefix",
+            if cache { "on" } else { "off" }
+        );
+        quick.push(measured);
         // A turn that generates: the copied prefix must give the tokens a computed one gives.
         produced.push(request(&mut engine, &shared, &tail, 12).tokens);
     }
     assert_eq!(
         produced[0], produced[1],
         "a copied prefix must not change the tokens"
+    );
+    assert!(
+        quick[1].processed < quick[0].processed,
+        "cache on must compute fewer tokens: off {} vs on {}",
+        quick[0].processed,
+        quick[1].processed
     );
     println!(
         "twelve tokens from a copied prefix are the ones a computed prefix gives: {:?}",
@@ -184,6 +199,21 @@ fn prefix_cache_gives_the_same_tokens_for_every_kv_type() {
             produced.push(request(&mut engine, &shared, &tail, 12));
         }
         assert_eq!(
+            produced[0].reused, 0,
+            "{kv_type:?}: with the cache off no prefix may be reused"
+        );
+        assert_eq!(
+            produced[1].reused,
+            shared.len(),
+            "{kv_type:?}: the whole shared prefix must be reused"
+        );
+        assert!(
+            produced[1].processed < produced[0].processed,
+            "{kv_type:?}: cache on must compute fewer tokens: off {} vs on {}",
+            produced[0].processed,
+            produced[1].processed
+        );
+        assert_eq!(
             produced[0].tokens, produced[1].tokens,
             "{kv_type:?}: a copied prefix changed the tokens"
         );
@@ -192,4 +222,40 @@ fn prefix_cache_gives_the_same_tokens_for_every_kv_type() {
             produced[1].reused, produced[1].tokens
         );
     }
+}
+
+/// `set_prefix_cache` must change behavior, not just a field: a donor is reused only while the
+/// cache is on, and turning it off frees what was parked. A setter that did nothing would leave
+/// one of these three requests reusing the wrong prefix.
+#[test]
+#[ignore = "prefill is a release-mode measurement; the gate runs it with --ignored --release"]
+fn set_prefix_cache_changes_whether_a_prefix_is_reused() {
+    let Some(path) = model_path() else {
+        eprintln!("no model: set VIPERA_TEST_MODEL");
+        return;
+    };
+    // Two blocks of shared tokens, with tails that cannot extend the common prefix.
+    let shared: Vec<u32> = (0..32u32).map(|i| 1000 + i).collect();
+    let tail = [11u32, 22, 33, 44];
+
+    let mut engine = engine(&path, false, KvCacheType::F16);
+    request(&mut engine, &shared, &[500, 501, 502, 503], 1);
+    let cold = request(&mut engine, &shared, &tail, 1);
+    assert_eq!(cold.reused, 0, "cache off: no prefix may be reused");
+
+    engine.set_prefix_cache(true);
+    request(&mut engine, &shared, &[600, 601, 602, 603], 1);
+    let warm = request(&mut engine, &shared, &tail, 1);
+    assert_eq!(
+        warm.reused,
+        shared.len(),
+        "cache on: the shared prefix must be reused"
+    );
+
+    engine.set_prefix_cache(false);
+    let cold_again = request(&mut engine, &shared, &tail, 1);
+    assert_eq!(
+        cold_again.reused, 0,
+        "turning the cache off must free the parked donor"
+    );
 }
