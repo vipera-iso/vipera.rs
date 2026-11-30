@@ -243,15 +243,19 @@ pub(crate) fn exact_dot_requested() -> bool {
     *EXACT.get_or_init(|| env_truthy(std::env::var("VIPERA_EXACT_DOT").ok().as_deref()))
 }
 
-/// Whether the `vpdpbusd` Q6_K kernel is on: it is the default, and `VIPERA_Q6K_VNNI=0` turns it
-/// off so the `maddubs` kernel can still be reproduced.
+/// Whether the `vpdpbusd` Q6_K kernel is on: it is the default, and `VIPERA_Q6K_VNNI=0`
+/// (also `false`/`off`/`no`) turns it off so the `maddubs` kernel can still be reproduced.
 pub(crate) fn q6k_vnni_requested() -> bool {
     static Q6K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *Q6K.get_or_init(|| {
-        std::env::var("VIPERA_Q6K_VNNI").map_or(true, |value| {
-            let value = value.trim();
-            !value.is_empty() && !env_truthy(Some(value))
-        })
+    *Q6K.get_or_init(|| q6k_vnni_from(std::env::var("VIPERA_Q6K_VNNI").ok().as_deref()))
+}
+
+/// The truth table behind [`q6k_vnni_requested`], split out so a test can exercise every value
+/// without setting an environment variable (forbidden by the workspace's `unsafe` policy).
+fn q6k_vnni_from(value: Option<&str>) -> bool {
+    value.is_none_or(|value| {
+        let value = value.trim().to_ascii_lowercase();
+        !matches!(value.as_str(), "0" | "false" | "off" | "no")
     })
 }
 
@@ -3393,5 +3397,33 @@ mod tests {
         let dot = dot_scalar(GgmlType::Iq4Nl, &data, &x, &[], None);
         let reference: f32 = expected.iter().zip(x.iter()).map(|(w, xv)| w * xv).sum();
         assert_eq!(dot.to_bits(), reference.to_bits());
+    }
+}
+
+#[cfg(test)]
+mod q6k_vnni_switch_tests {
+    use super::q6k_vnni_from;
+
+    #[test]
+    fn the_q6k_vnni_switch_parses_its_value() {
+        for on in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("1"),
+            Some("true"),
+            Some("on"),
+        ] {
+            assert!(q6k_vnni_from(on), "{on:?} must keep the VNNI kernel on");
+        }
+        for off in [
+            Some("0"),
+            Some("false"),
+            Some("off"),
+            Some("no"),
+            Some(" NO "),
+        ] {
+            assert!(!q6k_vnni_from(off), "{off:?} must turn the VNNI kernel off");
+        }
     }
 }
