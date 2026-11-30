@@ -2,8 +2,8 @@
 //! request-shaping between a JSON body and the engine — messages, sampling knobs, stop sequences,
 //! logprobs, and the hand-off of a queued turn to the scheduler.
 
-use std::sync::mpsc;
-use std::time::Instant;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use vipera_errors::ViperaError;
 use vipera_runtime::Generation;
@@ -14,7 +14,7 @@ use crate::http::{
     CORS_HEADERS, Request, Transport, now_seconds, request_id, respond, respond_error, sse,
 };
 use crate::json::{Json, quote};
-use crate::serve::{Event, MAX_CHOICES, MAX_STOP_SEQUENCES, Served};
+use crate::serve::{EVENT_QUEUE_CAPACITY, Event, MAX_CHOICES, MAX_STOP_SEQUENCES, Served};
 
 pub(crate) fn chat(
     served: &Served,
@@ -162,8 +162,18 @@ pub(crate) fn chat(
         )?;
         return Ok(400);
     }
-    let mut turns = match attach_turns(served, &ids, max_tokens, sampler, n, wants_logprobs, top_n)
-    {
+    let mut turns = match attach_turns(
+        served,
+        &ids,
+        max_tokens,
+        sampler,
+        n,
+        TurnFlags {
+            logprobs: wants_logprobs,
+            top_n,
+            streaming,
+        },
+    ) {
         Ok(turns) => turns,
         Err((status, code, message)) => {
             respond_error(stream, status, code, &message)?;
@@ -334,41 +344,40 @@ pub(crate) fn chat(
     let mut choices = String::new();
     while !turns.is_empty() {
         let (sequence, receiver) = turns.remove(0);
-        let mut finished: Option<Generation> = None;
-        let mut failure: Option<String> = None;
-        for event in receiver {
-            match event {
-                // A non-streaming caller only needs the generation; the tokens are in it.
-                Event::Token { .. } => {}
-                Event::Finished(generation) => {
-                    finished = Some(*generation);
-                    break;
-                }
-                Event::Failed(message) => {
-                    failure = Some(message);
-                    break;
-                }
-            }
-        }
-        release_sequence(served, sequence);
-        if let Some(message) = failure {
-            for (sequence, _) in turns.drain(..) {
+        let generation = match wait_turn(served, stream, sequence, &receiver) {
+            TurnEnd::Finished(generation) => {
                 release_sequence(served, sequence);
+                generation
             }
-            respond_error(stream, 500, "internal_error", &message)?;
-            return Ok(500);
-        }
-        let Some(generation) = finished else {
-            for (sequence, _) in turns.drain(..) {
+            TurnEnd::Failed(message) => {
                 release_sequence(served, sequence);
+                for (sequence, _) in turns.drain(..) {
+                    release_sequence(served, sequence);
+                }
+                respond_error(stream, 500, "internal_error", &message)?;
+                return Ok(500);
             }
-            respond_error(
-                stream,
-                500,
-                "internal_error",
-                "the turn ended without a generation",
-            )?;
-            return Ok(500);
+            TurnEnd::Ended => {
+                release_sequence(served, sequence);
+                for (sequence, _) in turns.drain(..) {
+                    release_sequence(served, sequence);
+                }
+                respond_error(
+                    stream,
+                    500,
+                    "internal_error",
+                    "the turn ended without a generation",
+                )?;
+                return Ok(500);
+            }
+            // Half-closed peer: this turn is cancelled and released; stop the rest and answer
+            // nothing — there is no reader left.
+            TurnEnd::Disconnected => {
+                for (sequence, _) in turns.drain(..) {
+                    cancel_sequence(served, sequence);
+                }
+                return Ok(200);
+            }
         };
         let text = served
             .tokenizer
@@ -573,8 +582,18 @@ pub(crate) fn completions(
         )?;
         return Ok(400);
     }
-    let mut turns = match attach_turns(served, &ids, max_tokens, sampler, n, wants_logprobs, top_n)
-    {
+    let mut turns = match attach_turns(
+        served,
+        &ids,
+        max_tokens,
+        sampler,
+        n,
+        TurnFlags {
+            logprobs: wants_logprobs,
+            top_n,
+            streaming,
+        },
+    ) {
         Ok(turns) => turns,
         Err((status, code, message)) => {
             respond_error(stream, status, code, &message)?;
@@ -741,40 +760,40 @@ pub(crate) fn completions(
     let mut choices = String::new();
     while !turns.is_empty() {
         let (sequence, receiver) = turns.remove(0);
-        let mut finished: Option<Generation> = None;
-        let mut failure: Option<String> = None;
-        for event in receiver {
-            match event {
-                Event::Token { .. } => {}
-                Event::Finished(generation) => {
-                    finished = Some(*generation);
-                    break;
-                }
-                Event::Failed(message) => {
-                    failure = Some(message);
-                    break;
-                }
-            }
-        }
-        release_sequence(served, sequence);
-        if let Some(message) = failure {
-            for (sequence, _) in turns.drain(..) {
+        let generation = match wait_turn(served, stream, sequence, &receiver) {
+            TurnEnd::Finished(generation) => {
                 release_sequence(served, sequence);
+                generation
             }
-            respond_error(stream, 500, "internal_error", &message)?;
-            return Ok(500);
-        }
-        let Some(generation) = finished else {
-            for (sequence, _) in turns.drain(..) {
+            TurnEnd::Failed(message) => {
                 release_sequence(served, sequence);
+                for (sequence, _) in turns.drain(..) {
+                    release_sequence(served, sequence);
+                }
+                respond_error(stream, 500, "internal_error", &message)?;
+                return Ok(500);
             }
-            respond_error(
-                stream,
-                500,
-                "internal_error",
-                "the turn ended without a generation",
-            )?;
-            return Ok(500);
+            TurnEnd::Ended => {
+                release_sequence(served, sequence);
+                for (sequence, _) in turns.drain(..) {
+                    release_sequence(served, sequence);
+                }
+                respond_error(
+                    stream,
+                    500,
+                    "internal_error",
+                    "the turn ended without a generation",
+                )?;
+                return Ok(500);
+            }
+            // Half-closed peer: this turn is cancelled and released; stop the rest and answer
+            // nothing — there is no reader left.
+            TurnEnd::Disconnected => {
+                for (sequence, _) in turns.drain(..) {
+                    cancel_sequence(served, sequence);
+                }
+                return Ok(200);
+            }
         };
         let text = served
             .tokenizer
@@ -1023,6 +1042,64 @@ fn release_sequence(served: &Served, sequence: u64) {
     }
 }
 
+/// Cancel one turn, drop its route, and release its blocks. Cancelling is idempotent, so a turn
+/// the scheduler already stopped is harmless.
+fn cancel_sequence(served: &Served, sequence: u64) {
+    served.router.unregister(sequence);
+    if let Ok(mut engine) = served.engine.lock() {
+        let _ = engine.cancel(sequence);
+        let _ = engine.release(sequence);
+    }
+}
+
+/// What a non-streaming turn ended with.
+enum TurnEnd {
+    Finished(Generation),
+    Failed(String),
+    /// The route was dropped with no terminal event.
+    Ended,
+    /// The client half-closed its request side: the turn was cancelled, nothing to answer.
+    Disconnected,
+}
+
+/// How long a non-streaming handler waits between checks for a half-closed peer.
+const HALF_CLOSE_POLL: Duration = Duration::from_millis(25);
+
+/// Wait for a non-streaming turn's terminal event. Tokens are ignored (`Event::Finished` carries
+/// the full `Generation`), and while waiting the peer is polled for half-close: a non-streaming
+/// caller reads nothing back until the whole turn is done, so a disconnect would otherwise go
+/// unnoticed and the turn would run to completion for no one. Half-close cancels the turn.
+fn wait_turn(
+    served: &Served,
+    stream: &mut dyn Transport,
+    sequence: u64,
+    receiver: &mpsc::Receiver<Event>,
+) -> TurnEnd {
+    loop {
+        match receiver.recv_timeout(HALF_CLOSE_POLL) {
+            Ok(Event::Token { .. }) => {}
+            Ok(Event::Finished(generation)) => return TurnEnd::Finished(*generation),
+            Ok(Event::Failed(message)) => return TurnEnd::Failed(message),
+            Err(RecvTimeoutError::Disconnected) => return TurnEnd::Ended,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        // A non-streaming request reads nothing after its body, so nothing else would notice.
+        if stream.half_closed() {
+            cancel_sequence(served, sequence);
+            return TurnEnd::Disconnected;
+        }
+    }
+}
+
+/// Per-request turn switches shared by every choice (`n`) of one request.
+#[derive(Clone, Copy)]
+struct TurnFlags {
+    logprobs: bool,
+    top_n: usize,
+    /// SSE streaming route: fed every token; non-streaming needs only the terminal event.
+    streaming: bool,
+}
+
 /// Attach `n` turns for one request, releasing the ones already queued if a later admit fails.
 fn attach_turns(
     served: &Served,
@@ -1030,8 +1107,7 @@ fn attach_turns(
     max_tokens: u32,
     sampler: SamplerConfig,
     n: usize,
-    logprobs: bool,
-    top_n: usize,
+    flags: TurnFlags,
 ) -> Result<Vec<QueuedTurn>, (u16, &'static str, String)> {
     let mut turns = Vec::with_capacity(n);
     for choice in 0..n {
@@ -1040,8 +1116,7 @@ fn attach_turns(
             ids,
             max_tokens,
             seed_for_choice(sampler, choice),
-            logprobs,
-            top_n,
+            flags,
         ) {
             Ok(turn) => turns.push(turn),
             Err(error) => {
@@ -1070,10 +1145,11 @@ fn attach_turn(
     ids: &[u32],
     max_tokens: u32,
     sampler: SamplerConfig,
-    logprobs: bool,
-    top_n: usize,
+    flags: TurnFlags,
 ) -> Result<QueuedTurn, (u16, &'static str, String)> {
-    let (sender, receiver) = mpsc::channel();
+    // Bounded queue: a handler that stops draining backs up here and the scheduler cancels the
+    // turn (`Router::dispatch`, `try_send`) instead of queueing tokens without limit.
+    let (sender, receiver) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
     let _admitting = served.router.admitting();
     let sequence = {
         // The lock is held only long enough to attach this request's sampler and queue its turn. The
@@ -1088,17 +1164,21 @@ fn attach_turn(
             let (status, code) = map_engine_error(&error);
             (status, code, error.to_string())
         })?;
-        engine.set_logprobs(sequence, logprobs).map_err(|error| {
-            let (status, code) = map_engine_error(&error);
-            (status, code, error.to_string())
-        })?;
-        engine.set_top_logprobs(sequence, top_n).map_err(|error| {
-            let (status, code) = map_engine_error(&error);
-            (status, code, error.to_string())
-        })?;
+        engine
+            .set_logprobs(sequence, flags.logprobs)
+            .map_err(|error| {
+                let (status, code) = map_engine_error(&error);
+                (status, code, error.to_string())
+            })?;
+        engine
+            .set_top_logprobs(sequence, flags.top_n)
+            .map_err(|error| {
+                let (status, code) = map_engine_error(&error);
+                (status, code, error.to_string())
+            })?;
         // The route goes in before the turn is queued: a step that starts the moment after
         // `enqueue` must already have somewhere to send the first token.
-        served.router.register(sequence, sender);
+        served.router.register(sequence, sender, flags.streaming);
         if let Err(error) = engine.enqueue(sequence) {
             served.router.unregister(sequence);
             let _ = engine.release(sequence);

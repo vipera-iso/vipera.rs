@@ -40,13 +40,35 @@ use vipera_runtime::{ForwardContext, ForwardPass};
 const TOKENS_PER_BLOCK: u64 = 16;
 
 fn model_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("VIPERA_TEST_MODEL") {
+    let found = if let Some(path) = std::env::var_os("VIPERA_TEST_MODEL") {
         let path = PathBuf::from(path);
-        return path.exists().then_some(path);
+        path.exists().then_some(path)
+    } else {
+        let home = std::env::var_os("HOME");
+        home.map(|home| {
+            PathBuf::from(home).join(".vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf")
+        })
+        .filter(|path| path.exists())
+    };
+    if found.is_none() && require_model() {
+        panic!(
+            "VIPERA_REQUIRE_MODEL is set but no model was found; set VIPERA_TEST_MODEL to a GGUF, \
+             or place one at ~/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+        );
     }
-    let home = std::env::var_os("HOME")?;
-    let path = PathBuf::from(home).join(".vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf");
-    path.exists().then_some(path)
+    found
+}
+
+/// CI sets `VIPERA_REQUIRE_MODEL=1`: a missing model is a failure, not a printed skip. Unset,
+/// empty, `0`, `false`, `no` or `off` keeps the local printed-skip behavior.
+fn require_model() -> bool {
+    match std::env::var("VIPERA_REQUIRE_MODEL") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        ),
+        Err(_) => false,
+    }
 }
 
 fn argmax(values: &[f32]) -> usize {
@@ -1214,6 +1236,7 @@ fn print_llama_hint(what: &str) {
 #[test]
 fn logits_each_matches_single_passes() {
     let Some(path) = model_path() else {
+        eprintln!("skipped: no model; set VIPERA_TEST_MODEL");
         return;
     };
     let mut backend = CpuBackend::load(&path).expect("load model");

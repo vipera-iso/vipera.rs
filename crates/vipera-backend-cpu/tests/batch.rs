@@ -3,8 +3,9 @@
 //!
 //! That is the claim the batched kernels rest on: one weight read shared across `B` activations may
 //! not change a single bit of any sequence's arithmetic. The check needs a real model, so it is
-//! skipped — with the reason printed — when none is available. Run it with `--nocapture` to see
-//! whether it ran:
+//! skipped — with the reason printed, never silently — when none is available, unless
+//! `VIPERA_REQUIRE_MODEL` is set (CI), in which case a missing model is a hard failure. Run it with
+//! `--nocapture` to see whether it ran:
 //!
 //! ```text
 //! VIPERA_TEST_MODEL=~/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf \
@@ -115,13 +116,35 @@ fn entries<'a>(
 }
 
 fn model_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("VIPERA_TEST_MODEL") {
+    let found = if let Some(path) = std::env::var_os("VIPERA_TEST_MODEL") {
         let path = PathBuf::from(path);
-        return path.exists().then_some(path);
+        path.exists().then_some(path)
+    } else {
+        let home = std::env::var_os("HOME");
+        home.map(|home| {
+            PathBuf::from(home).join(".vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf")
+        })
+        .filter(|path| path.exists())
+    };
+    if found.is_none() && require_model() {
+        panic!(
+            "VIPERA_REQUIRE_MODEL is set but no model was found; set VIPERA_TEST_MODEL to a GGUF, \
+             or place one at ~/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+        );
     }
-    let home = std::env::var_os("HOME")?;
-    let path = PathBuf::from(home).join(".vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf");
-    path.exists().then_some(path)
+    found
+}
+
+/// CI sets `VIPERA_REQUIRE_MODEL=1`: a missing model is a failure, not a printed skip. Unset,
+/// empty, `0`, `false`, `no` or `off` keeps the local printed-skip behavior.
+fn require_model() -> bool {
+    match std::env::var("VIPERA_REQUIRE_MODEL") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        ),
+        Err(_) => false,
+    }
 }
 
 fn argmax(values: &[f32]) -> usize {

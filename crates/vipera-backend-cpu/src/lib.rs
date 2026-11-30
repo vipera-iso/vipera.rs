@@ -17,7 +17,7 @@ pub mod mla;
 pub mod model;
 mod pool;
 pub mod profile;
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) mod q4k8_lab;
 #[cfg(test)]
 pub(crate) mod q5_1_lab;

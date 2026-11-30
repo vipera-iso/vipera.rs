@@ -34,9 +34,13 @@ features() { cargo test -p vipera-server --features acme --locked; }
 
 # The two measurement tests that assert (EXC-004). Release because a debug build cannot time them;
 # without a model they print the reason and pass.
+# Then the Q3_K band drift check (scripts/q3k-band-drift.sh) against the checked-in baseline
+# scripts/q3k-band-baseline.txt. One host only: it measures when a model is present and the host and
+# model match the baseline; otherwise it prints why it is skipping and passes.
 measure() {
     cargo test -p vipera-backend-cpu --release --locked \
         --test prefix_cache --test alignment_probe -- --ignored
+    scripts/q3k-band-drift.sh
 }
 
 # The CUDA seam: the paged KV layout, the `ForwardPass` implementation and the parity harness. Without

@@ -34,6 +34,11 @@ jobs:
       # Every stage reports, so one red does not hide the other six.
       fail-fast: false
       matrix:
+        # `measure` is the perf gate: the EXC-004 timing tests plus the Q3_K band drift check
+        # (scripts/q3k-band-drift.sh) against the checked-in scripts/q3k-band-baseline.txt. The
+        # drift half needs a model and the one host labeled in that baseline; on ubuntu-latest and
+        # every other host it prints why it is skipping and passes — one host is labeled, no second
+        # host is required.
         stage: [fmt, lint, build, test, features, measure, gpu]
     steps:
       - uses: actions/checkout@v7

@@ -9,7 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::json::quote;
 
-/// Bodies larger than this are refused instead of buffered.
+/// Bodies larger than this are refused instead of buffered (`413`).
+///
+/// The raw cap is not the whole memory story: a body under it cannot inflate a parsed tree past
+/// `json::MAX_CONTAINER_LEN` per array/object and `json::MAX_NODES` values in total (`400`).
 pub(crate) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Request line plus headers must fit here; anything larger is not a chat request.
 pub(crate) const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -17,9 +20,27 @@ pub(crate) const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// The request path only ever reads and writes bytes, so it is written against this rather than
 /// against `TcpStream`; the address and the socket timeouts stay at the accept loop, where the
 /// socket still is.
-pub(crate) trait Transport: std::io::Read + std::io::Write {}
+pub(crate) trait Transport: std::io::Read + std::io::Write {
+    /// True when the peer has half-closed its write side: no more request bytes can arrive and a
+    /// read would return `0`. Checked without consuming anything. Default `false`; only a raw
+    /// `TcpStream` can probe this, and TLS has no peekable half-close.
+    fn half_closed(&mut self) -> bool {
+        false
+    }
+}
 
-impl Transport for TcpStream {}
+impl Transport for TcpStream {
+    fn half_closed(&mut self) -> bool {
+        if self.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut probe = [0u8; 1];
+        // `peek`, not `read`: a pipelined byte stays in the socket; only `Ok(0)` means EOF.
+        let closed = matches!(self.peek(&mut probe), Ok(0));
+        let _ = self.set_nonblocking(false);
+        closed
+    }
+}
 
 impl Transport for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {}
 
@@ -380,6 +401,42 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn half_closed_is_true_once_the_peer_shuts_down_its_write_side() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let mut client = std::net::TcpStream::connect(address).expect("connect");
+        let (mut server, _) = listener.accept().expect("accept");
+        assert!(!server.half_closed(), "peer still connected");
+
+        // Probing does not consume: a pending byte is still readable afterwards.
+        use std::io::Write as _;
+        client.write_all(b"x").expect("send");
+        assert!(!server.half_closed(), "pending data is not EOF");
+        let mut byte = [0u8; 1];
+        use std::io::Read as _;
+        assert_eq!(
+            server.read(&mut byte).expect("read"),
+            1,
+            "byte not consumed by probe"
+        );
+        assert_eq!(byte[0], b'x');
+
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("half-close");
+        // The FIN crosses asynchronously; poll rather than sleep once.
+        let mut closed = false;
+        for _ in 0..100 {
+            if server.half_closed() {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(closed, "half-close must be seen once the FIN arrives");
     }
 
     #[test]

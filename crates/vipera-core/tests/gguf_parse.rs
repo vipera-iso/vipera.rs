@@ -259,3 +259,42 @@ fn rejects_a_duplicate_metadata_key() {
     let err = GgufFile::parse(&fixture.build()).unwrap_err();
     assert!(err.to_string().contains("more than once"), "{err}");
 }
+
+#[test]
+fn rejects_duplicate_tensor_names() {
+    let mut fixture = Fixture::minimal();
+    fixture.tensors = vec![
+        Tensor::f32("token_embd.weight", &[4]),
+        Tensor::f32("token_embd.weight", &[4]),
+    ];
+    let err = GgufFile::parse(&fixture.build()).unwrap_err();
+    assert!(err.to_string().contains("more than once"), "{err}");
+}
+
+#[test]
+fn many_distinct_tensor_names_parse_without_panic() {
+    // Distinct names plus enough data; duplicate scanning must stay total and panic-free.
+    let count = 2_000usize;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"GGUF");
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&(count as u64).to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // no metadata
+    for i in 0..count {
+        let name = format!("t{i}.weight");
+        let name_bytes = name.as_bytes();
+        bytes.extend_from_slice(&(name_bytes.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(name_bytes);
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // rank 1
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // dim 1
+        bytes.extend_from_slice(&GgmlType::F32.id().to_le_bytes());
+        bytes.extend_from_slice(&((i as u64) * 4).to_le_bytes()); // offset
+    }
+    while bytes.len() % 32 != 0 {
+        bytes.push(0);
+    }
+    bytes.extend(std::iter::repeat_n(0u8, count * 4));
+
+    let file = GgufFile::parse(&bytes).expect("distinct names parse");
+    assert_eq!(file.tensors.len(), count);
+}

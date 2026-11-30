@@ -4,7 +4,8 @@
 //! Both tests assert — a copied prefix must produce the tokens a computed prefix produces, for every
 //! KV type — so they are not skipped for being measurements. They are `#[ignore]`d only because a
 //! debug build cannot prefill 480 tokens in a usable time: the gate runs them in release with
-//! `--ignored`, and without a model they print the reason and return, the way the other
+//! `--ignored`, and without a model they print the reason and return — unless
+//! `VIPERA_REQUIRE_MODEL` is set, when a missing model is a hard failure — the way the other
 //! model-dependent tests here do. With a model, the printed time and `processed` columns show the
 //! reuse as well as checking it:
 //!
@@ -21,13 +22,35 @@ use vipera_runtime::engine::{Engine, EngineConfig};
 use vipera_runtime::kv::{DEFAULT_TOKENS_PER_BLOCK, KvCache, KvConfig};
 
 fn model_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("VIPERA_TEST_MODEL") {
+    let found = if let Some(path) = std::env::var_os("VIPERA_TEST_MODEL") {
         let path = PathBuf::from(path);
-        return path.exists().then_some(path);
+        path.exists().then_some(path)
+    } else {
+        let home = std::env::var_os("HOME");
+        home.map(|home| {
+            PathBuf::from(home).join(".vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf")
+        })
+        .filter(|path| path.exists())
+    };
+    if found.is_none() && require_model() {
+        panic!(
+            "VIPERA_REQUIRE_MODEL is set but no model was found; set VIPERA_TEST_MODEL to a GGUF, \
+             or place one at ~/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+        );
     }
-    let home = std::env::var_os("HOME")?;
-    let path = PathBuf::from(home).join(".vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf");
-    path.exists().then_some(path)
+    found
+}
+
+/// CI sets `VIPERA_REQUIRE_MODEL=1`: a missing model is a failure, not a printed skip. Unset,
+/// empty, `0`, `false`, `no` or `off` keeps the local printed-skip behavior.
+fn require_model() -> bool {
+    match std::env::var("VIPERA_REQUIRE_MODEL") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        ),
+        Err(_) => false,
+    }
 }
 
 fn engine(path: &PathBuf, cache: bool, kv_type: KvCacheType) -> Engine<CpuBackend> {
