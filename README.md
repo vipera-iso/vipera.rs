@@ -135,9 +135,11 @@ curl -s localhost:8080/v1/chat/completions \
 - **HTTP server** (`vipera serve`): `POST /v1/chat/completions` and `POST /v1/completions`
   (streaming SSE and non-streaming), request `stop` sequences, streamed usage
   (`stream_options.include_usage`), token logprobs with top alternatives, up to four `n` choices on
-  the non-streaming path, `response_format: json_object` validation, `GET /v1/models`, `/health`,
-  `/ready`, `/metrics`, bearer auth, error envelopes, and a per-key (or per-peer) request budget
-  (600/min by default, `--rate-limit N`, `--rate-limit 0` turns it off). `--tls-cert`/`--tls-key`
+  the non-streaming path, `response_format: json_object`/`json_schema` validation, `GET /v1/models`,
+  `/health`, `/ready`, `/metrics`, `/slots`, `/tokenize`, `/detokenize` and `POST /v1/embeddings`.
+  See [`docs/openapi.yaml`](docs/openapi.yaml) and [`docs/http-api.md`](docs/http-api.md) for the
+  full contract and copy-paste curl examples. Bearer auth, error envelopes, and a per-key (or per-peer)
+  request budget (600/min by default, `--rate-limit N`, `--rate-limit 0` turns it off). `--tls-cert`/`--tls-key`
   serve HTTPS and re-read the files when they change; a build with `--features acme` can order and
   renew the certificate itself (`--acme-domain`, HTTP-01). Every request writes one JSON line to stderr
   (`{"event":"request","peer":…,"method":…,"path":…,"status":…,"micros":…}`, the same shape

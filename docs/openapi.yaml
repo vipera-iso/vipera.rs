@@ -1,0 +1,1152 @@
+openapi: 3.0.3
+info:
+  title: vipera.rs HTTP API
+  version: 1.0.0
+  description: |-
+    Contract implemented by `vipera serve` in this checkout. Derived by reading
+    the router and embedding handlers in `crates/vipera-server/src/serve.rs`
+    and the completion builders in `crates/vipera-server/src/handler.rs`; it is
+    not a wish list.
+
+    Ten routes are implemented: GET /health, GET /ready, GET /v1/models,
+    GET /metrics, GET /slots, POST /v1/chat/completions, POST /v1/completions,
+    POST /v1/embeddings, POST /tokenize and POST /detokenize. OPTIONS is
+    answered as a CORS preflight on any path. There is no /v1/messages or
+    /api/* route in this revision; do not generate clients for them from this
+    document.
+
+    Authentication is conditional: starting the server with `--api-key KEY`
+    requires `Authorization: Bearer KEY` on every route except GET /health and
+    the OPTIONS preflight. Without `--api-key` no credential is checked, and
+    binding to a non-loopback address is refused. The bearerAuth requirement
+    below describes the key-configured deployment; sending the header to a
+    server with no key configured is harmless.
+
+    One request per connection, HTTP/1.1, `Connection: close`. Bodies must be
+    `Content-Length` framed (chunked request bodies are refused). A body over
+    8 MiB is refused with 413. The default budget is 600 requests per minute
+    per key (or per peer with no key), answered with 429 and `Retry-After`;
+    `--rate-limit 0` turns it off.
+servers:
+  - url: http://localhost:8080
+    description: |-
+      Default host and port of `vipera serve` (127.0.0.1:8080). With
+      --tls-cert/--tls-key the same routes are served over https.
+tags:
+  - name: Generation
+  - name: Embeddings
+  - name: Tokenizer
+  - name: Operations
+paths:
+  /health:
+    get:
+      tags: [Operations]
+      operationId: health
+      summary: Liveness probe
+      description: The only route that is never authenticated or rate limited.
+      security: []
+      responses:
+        '200':
+          description: Server is up.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /ready:
+    get:
+      tags: [Operations]
+      operationId: ready
+      summary: Readiness probe with the served model id
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Model is loaded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadyResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /v1/models:
+    get:
+      tags: [Operations]
+      operationId: listModels
+      summary: List the one model this server serves
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: One model entry, with --model-id or the GGUF file stem as id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /metrics:
+    get:
+      tags: [Operations]
+      operationId: metrics
+      summary: Prometheus text exposition of request, token and KV counters
+      description: |-
+        Exposes vipera_requests_total, request duration and time-to-first-token
+        histograms, vipera_tokens_generated_total, vipera_kv_blocks_in_use,
+        prompt/decode token totals and seconds, prompt/decode tokens per second
+        and vipera_oom_events_total.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Prometheus metrics, version 0.0.4 text format.
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: |-
+                  vipera_requests_total{endpoint="health",status="200"} 3
+                  vipera_tokens_generated_total 42
+                  vipera_kv_blocks_in_use 2
+                  vipera_oom_events_total 0
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /slots:
+    get:
+      tags: [Operations]
+      operationId: slots
+      summary: Live generation slots and their KV usage
+      description: Only sequences with a waiting handler are listed.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Current slots.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SlotsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /v1/chat/completions:
+    post:
+      tags: [Generation]
+      operationId: createChatCompletion
+      summary: OpenAI-compatible chat completion
+      description: |-
+        Non-streaming returns one JSON object. With `stream: true` the response
+        is `text/event-stream`: one `data: {...}` frame per visible token delta,
+        optional tool-call delta frames, a final frame with `finish_reason`,
+        an optional usage-only frame when `stream_options.include_usage` is
+        true, and `data: [DONE]`. A mid-stream failure is sent as
+        `data: {"error":"message"}` before `[DONE]`, still with HTTP 200.
+
+        Constraints enforced by this server: `messages` must be non-empty;
+        roles are system, user, assistant and tool; `n` is 1..4 and `n > 1`
+        requires `stream: false`; `logprobs` defaults to false and
+        `top_logprobs` must be 0..5 and requires `logprobs: true`;
+        `response_format: json_object` requires `stream: false`;
+        `tool_choice` requires `tools`, and a named choice must name a
+        declared tool. A `model` different from the served id returns 404.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatCompletionRequest'
+            example:
+              messages:
+                - role: user
+                  content: hi
+              max_tokens: 32
+              temperature: 0
+              stream: false
+      responses:
+        '200':
+          description: Completion, or an SSE stream when `stream` is true.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatCompletionResponse'
+            text/event-stream:
+              schema:
+                type: string
+                description: |-
+                  `data:` lines with ChatCompletionChunk objects, terminated by
+                  `data: [DONE]`.
+                example: |-
+                  data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"local","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"logprobs":null,"finish_reason":null}]}
+                  data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"local","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}]}
+                  data: [DONE]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/completions:
+    post:
+      tags: [Generation]
+      operationId: createTextCompletion
+      summary: Legacy text completion
+      description: |-
+        Same sampling, stop, logprob, `n`, `response_format` and streaming
+        behaviour as chat, but takes a single `prompt` string instead of
+        messages. The prompt must not be empty and must be shorter than the
+        context; the id prefix is `cmpl-`. Streaming frames use
+        `object: text_completion` and a `text` delta instead of `delta`.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TextCompletionRequest'
+            example:
+              prompt: The capital of France is
+              max_tokens: 12
+              temperature: 0
+      responses:
+        '200':
+          description: Completion, or an SSE stream when `stream` is true.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TextCompletionResponse'
+            text/event-stream:
+              schema:
+                type: string
+                description: '`data:` lines with TextCompletionChunk objects, terminated by `data: [DONE]`.'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/embeddings:
+    post:
+      tags: [Embeddings]
+      operationId: createEmbedding
+      summary: OpenAI-compatible embedding vectors
+      description: |-
+        `input` is one string or a non-empty array of strings; every string
+        must encode to at least one token. `model`, when present, must be a
+        string but is ignored: the response always reports the model this
+        process loaded, which is the one that computed the pass. Unlike the
+        completion routes, a different `model` value is not an error. Each
+        vector is L2-normalised. There is no streaming mode and no `dimensions`
+        parameter.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmbeddingRequest'
+            example:
+              input:
+                - Xin chào Việt Nam
+                - hello
+              model: model
+      responses:
+        '200':
+          description: One embedding per input, in request order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmbeddingResponse'
+              example:
+                object: list
+                data:
+                  - object: embedding
+                    index: 0
+                    embedding: [0.12, -0.34, 0.93]
+                  - object: embedding
+                    index: 1
+                    embedding: [0.51, 0.22, -0.83]
+                model: model
+                usage:
+                  prompt_tokens: 9
+                  total_tokens: 9
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /tokenize:
+    post:
+      tags: [Tokenizer]
+      operationId: tokenize
+      summary: Encode text into the model's token ids
+      description: |-
+        `tokens` are vocabulary pieces (byte-fallback pieces appear as
+        `<0xNN>` labels), `ids` are the token ids, and `text` echoes the input.
+        `text` must be a string; malformed UTF-8 and trailing JSON data are 400.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenizeRequest'
+            example:
+              text: Xin chào Việt Nam
+      responses:
+        '200':
+          description: Encoded text.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /detokenize:
+    post:
+      tags: [Tokenizer]
+      operationId: detokenize
+      summary: Decode token ids back into text
+      description: |-
+        `ids` must be an array of integers in 0..=4294967295. An id outside the
+        vocabulary is 422; every other tokenizer failure is 500.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DetokenizeRequest'
+            example:
+              ids: [1, 2, 3]
+      responses:
+        '200':
+          description: Decoded ids.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/ServerError'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |-
+        Required only when the server was started with `--api-key KEY`; the
+        value is exactly that key. GET /health and OPTIONS are exempt.
+  responses:
+    BadRequest:
+      description: Malformed or rejected request body or parameters.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: messages must not be empty
+              type: invalid_request_error
+              code: invalid_request
+    Unauthorized:
+      description: Missing or wrong API key when one is configured.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: missing or wrong API key
+              type: authentication_error
+              code: unauthorized
+    NotFound:
+      description: No such route, or a `model` that is not the served model.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: no model named "other"
+              type: invalid_request_error
+              code: model_not_found
+    Unprocessable:
+      description: Valid JSON but an unacceptable value, such as a too-long prompt or an id outside the vocabulary.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: prompt is 2048 tokens but the context holds 2048
+              type: invalid_request_error
+              code: context_too_long
+    RateLimited:
+      description: Request budget exhausted.
+      headers:
+        Retry-After:
+          description: Seconds until another request is admitted.
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: request rate limit exceeded
+              type: rate_limit_error
+              code: rate_limited
+    ServerError:
+      description: Internal failure.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: tokenizer failed
+              type: server_error
+              code: server_error
+    ServiceUnavailable:
+      description: More than 64 simultaneous connections; the request was not spawned.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: too many concurrent connections
+              type: server_error
+              code: overloaded
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code]
+          properties:
+            message:
+              type: string
+            type:
+              type: string
+              enum: [authentication_error, invalid_request_error, rate_limit_error, server_error]
+            code:
+              type: string
+              description: |-
+                One of unauthorized, not_found, invalid_request, rate_limited,
+                model_not_found, context_too_long, invalid_tool_call,
+                invalid_json_output, overloaded, internal_error, server_error.
+    HealthResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+    ReadyResponse:
+      type: object
+      required: [status, model]
+      properties:
+        status:
+          type: string
+          enum: [ready]
+        model:
+          type: string
+          description: --model-id, or the GGUF file stem.
+    ModelObject:
+      type: object
+      required: [id, object, owned_by]
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          enum: [model]
+        owned_by:
+          type: string
+          enum: [local]
+    ModelsResponse:
+      type: object
+      required: [object, data]
+      properties:
+        object:
+          type: string
+          enum: [list]
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModelObject'
+    Slot:
+      type: object
+      required: [id, phase, processed, kv_blocks, kv_bytes]
+      properties:
+        id:
+          type: integer
+          format: int64
+        phase:
+          type: string
+          enum: [admitted, prefill, decode, finished, cancelled, failed]
+        processed:
+          type: integer
+          minimum: 0
+          description: Tokens already sent through a forward pass.
+        kv_blocks:
+          type: integer
+          minimum: 0
+        kv_bytes:
+          type: integer
+          minimum: 0
+    SlotsResponse:
+      type: object
+      required: [slots]
+      properties:
+        slots:
+          type: array
+          items:
+            $ref: '#/components/schemas/Slot'
+    TokenizeRequest:
+      type: object
+      required: [text]
+      additionalProperties: false
+      properties:
+        text:
+          type: string
+    DetokenizeRequest:
+      type: object
+      required: [ids]
+      additionalProperties: false
+      properties:
+        ids:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+            maximum: 4294967295
+    TokenResponse:
+      type: object
+      required: [text, tokens, ids]
+      properties:
+        text:
+          type: string
+        tokens:
+          type: array
+          description: One vocabulary piece per id; byte pieces appear as `<0xNN>`.
+          items:
+            type: string
+        ids:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+            maximum: 4294967295
+    SamplingParams:
+      type: object
+      description: Shared sampling knobs for both completion routes.
+      properties:
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+          description: Clamped to 0..2. Sampler default applies when absent.
+        top_p:
+          type: number
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 1
+        top_k:
+          type: integer
+          minimum: 0
+        min_p:
+          type: number
+          minimum: 0
+          maximum: 0.999999
+        seed:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+        repetition_penalty:
+          type: number
+          minimum: 0
+          exclusiveMinimum: true
+        presence_penalty:
+          type: number
+          minimum: -2
+          maximum: 2
+        frequency_penalty:
+          type: number
+          minimum: -2
+          maximum: 2
+        logit_bias:
+          type: object
+          description: |-
+            Map from decimal token id to a bias clamped to -100..100. At most
+            MAX_LOGIT_BIAS entries (see the sampler crate); keys must parse as
+            token ids and values must be finite numbers.
+          additionalProperties:
+            type: number
+            minimum: -100
+            maximum: 100
+        stop:
+          description: At most four non-empty strings.
+          oneOf:
+            - type: string
+            - type: array
+              maxItems: 4
+              items:
+                type: string
+    StreamOptions:
+      type: object
+      properties:
+        include_usage:
+          type: boolean
+          default: false
+          description: Emit a final usage-only chunk before `[DONE]`.
+    ResponseFormat:
+      description: |-
+        `text` is the default; `json_object` only checks that the whole reply
+        is a JSON object and cannot be combined with streaming; `json_schema`
+        compiles the schema to a grammar and may be streamed.
+      oneOf:
+        - type: object
+          required: [type]
+          properties:
+            type:
+              type: string
+              enum: [text]
+        - type: object
+          required: [type]
+          properties:
+            type:
+              type: string
+              enum: [json_object]
+        - type: object
+          required: [type, json_schema]
+          properties:
+            type:
+              type: string
+              enum: [json_schema]
+            json_schema:
+              type: object
+              required: [schema]
+              properties:
+                name:
+                  type: string
+                strict:
+                  type: boolean
+                schema:
+                  type: object
+                  description: JSON Schema object compiled to a GBNF-like grammar.
+                  additionalProperties: true
+    ToolFunction:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        description:
+          type: string
+        parameters:
+          type: object
+          description: JSON Schema object for the call arguments.
+          additionalProperties: true
+    ToolDefinition:
+      type: object
+      required: [type, function]
+      properties:
+        type:
+          type: string
+          enum: [function]
+        function:
+          $ref: '#/components/schemas/ToolFunction'
+    ToolChoice:
+      description: A string hint or a named function choice; must name a declared tool.
+      oneOf:
+        - type: string
+          enum: [auto, none, required]
+        - type: object
+          required: [type, function]
+          properties:
+            type:
+              type: string
+              enum: [function]
+            function:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+    TextPart:
+      type: object
+      required: [text]
+      properties:
+        type:
+          type: string
+          enum: [text]
+        text:
+          type: string
+    ChatMessage:
+      type: object
+      required: [role, content]
+      properties:
+        role:
+          type: string
+          enum: [system, user, assistant, tool]
+        content:
+          nullable: true
+          description: |-
+            String content, an array of `{type: text, text: ...}` parts whose
+            text values are joined, or null on an assistant turn carrying only
+            `tool_calls`.
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                $ref: '#/components/schemas/TextPart'
+        tool_calls:
+          type: array
+          items:
+            $ref: '#/components/schemas/ToolCall'
+    ChatCompletionRequest:
+      allOf:
+        - $ref: '#/components/schemas/SamplingParams'
+        - type: object
+          required: [messages]
+          properties:
+            messages:
+              type: array
+              minItems: 1
+              items:
+                $ref: '#/components/schemas/ChatMessage'
+            model:
+              type: string
+              description: If present, must equal the served model id, otherwise 404.
+            max_tokens:
+              type: integer
+              minimum: 1
+              default: 256
+              description: Clamped to the remaining context; the server always draws at least one token.
+            stream:
+              type: boolean
+              default: false
+            stream_options:
+              $ref: '#/components/schemas/StreamOptions'
+            n:
+              type: integer
+              minimum: 1
+              maximum: 4
+              default: 1
+              description: 'Only supported with `stream: false`.'
+            logprobs:
+              type: boolean
+              default: false
+            top_logprobs:
+              type: integer
+              minimum: 0
+              maximum: 5
+              default: 0
+              description: 'Requires `logprobs: true`.'
+            response_format:
+              $ref: '#/components/schemas/ResponseFormat'
+            tools:
+              type: array
+              maxItems: 64
+              items:
+                $ref: '#/components/schemas/ToolDefinition'
+            tool_choice:
+              $ref: '#/components/schemas/ToolChoice'
+    TextCompletionRequest:
+      allOf:
+        - $ref: '#/components/schemas/SamplingParams'
+        - type: object
+          required: [prompt]
+          properties:
+            prompt:
+              type: string
+              minLength: 1
+            model:
+              type: string
+              description: If present, must equal the served model id, otherwise 404.
+            max_tokens:
+              type: integer
+              minimum: 1
+              default: 256
+            stream:
+              type: boolean
+              default: false
+            stream_options:
+              $ref: '#/components/schemas/StreamOptions'
+            n:
+              type: integer
+              minimum: 1
+              maximum: 4
+              default: 1
+              description: 'Only supported with `stream: false`.'
+            logprobs:
+              type: boolean
+              default: false
+            top_logprobs:
+              type: integer
+              minimum: 0
+              maximum: 5
+              default: 0
+            response_format:
+              $ref: '#/components/schemas/ResponseFormat'
+    Usage:
+      type: object
+      required: [prompt_tokens, completion_tokens, total_tokens]
+      properties:
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+    TopLogprob:
+      type: object
+      required: [token, logprob, bytes]
+      properties:
+        token:
+          type: string
+        logprob:
+          nullable: true
+          type: number
+          description: null when the sampled value was not finite.
+        bytes:
+          nullable: true
+          type: array
+          items:
+            type: integer
+    LogprobEntry:
+      type: object
+      required: [token, logprob, bytes, top_logprobs]
+      properties:
+        token:
+          type: string
+        logprob:
+          nullable: true
+          type: number
+        bytes:
+          nullable: true
+          type: array
+          items:
+            type: integer
+        top_logprobs:
+          type: array
+          items:
+            $ref: '#/components/schemas/TopLogprob'
+    Logprobs:
+      type: object
+      required: [content]
+      properties:
+        content:
+          type: array
+          items:
+            $ref: '#/components/schemas/LogprobEntry'
+    FunctionCall:
+      type: object
+      required: [name, arguments]
+      properties:
+        name:
+          type: string
+        arguments:
+          type: string
+          description: JSON-encoded object.
+    ToolCall:
+      type: object
+      required: [id, type, function]
+      properties:
+        id:
+          type: string
+          example: call_abc_0
+        type:
+          type: string
+          enum: [function]
+        function:
+          $ref: '#/components/schemas/FunctionCall'
+    AssistantMessage:
+      type: object
+      required: [role, content]
+      properties:
+        role:
+          type: string
+          enum: [assistant]
+        content:
+          type: string
+        tool_calls:
+          type: array
+          items:
+            $ref: '#/components/schemas/ToolCall'
+    FinishReason:
+      type: string
+      enum: [stop, length, tool_calls, cancelled, error]
+      nullable: true
+    ChatChoice:
+      type: object
+      required: [index, message, logprobs, finish_reason]
+      properties:
+        index:
+          type: integer
+        message:
+          $ref: '#/components/schemas/AssistantMessage'
+        logprobs:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/Logprobs'
+        finish_reason:
+          $ref: '#/components/schemas/FinishReason'
+    ChatCompletionResponse:
+      type: object
+      required: [id, object, created, model, choices, usage]
+      properties:
+        id:
+          type: string
+          example: chatcmpl-1
+        object:
+          type: string
+          enum: [chat.completion]
+        created:
+          type: integer
+          format: int64
+          description: Unix seconds.
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChatChoice'
+        usage:
+          $ref: '#/components/schemas/Usage'
+    ChatDelta:
+      type: object
+      description: |-
+        Content frames carry `role: assistant` and `content`; tool frames carry
+        `tool_calls`; the final and usage frames carry an empty object.
+      properties:
+        role:
+          type: string
+          enum: [assistant]
+        content:
+          type: string
+        tool_calls:
+          type: array
+          items:
+            $ref: '#/components/schemas/ToolCall'
+    ChatChoiceChunk:
+      type: object
+      required: [index, delta, logprobs, finish_reason]
+      properties:
+        index:
+          type: integer
+        delta:
+          $ref: '#/components/schemas/ChatDelta'
+        logprobs:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/Logprobs'
+        finish_reason:
+          $ref: '#/components/schemas/FinishReason'
+    ChatCompletionChunk:
+      type: object
+      required: [id, object, created, model, choices]
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          enum: [chat.completion.chunk]
+        created:
+          type: integer
+          format: int64
+        model:
+          type: string
+        choices:
+          type: array
+          description: Empty for the usage-only frame.
+          items:
+            $ref: '#/components/schemas/ChatChoiceChunk'
+        usage:
+          $ref: '#/components/schemas/Usage'
+    TextChoice:
+      type: object
+      required: [text, index, logprobs, finish_reason]
+      properties:
+        text:
+          type: string
+        index:
+          type: integer
+        logprobs:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/Logprobs'
+        finish_reason:
+          $ref: '#/components/schemas/FinishReason'
+    TextCompletionResponse:
+      type: object
+      required: [id, object, created, model, choices, usage]
+      properties:
+        id:
+          type: string
+          example: cmpl-1
+        object:
+          type: string
+          enum: [text_completion]
+        created:
+          type: integer
+          format: int64
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            $ref: '#/components/schemas/TextChoice'
+        usage:
+          $ref: '#/components/schemas/Usage'
+    TextCompletionChunk:
+      type: object
+      required: [id, object, created, model, choices]
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          enum: [text_completion]
+        created:
+          type: integer
+          format: int64
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            required: [text, index, logprobs, finish_reason]
+            properties:
+              text:
+                type: string
+              index:
+                type: integer
+              logprobs:
+                nullable: true
+                allOf:
+                  - $ref: '#/components/schemas/Logprobs'
+              finish_reason:
+                $ref: '#/components/schemas/FinishReason'
+        usage:
+          $ref: '#/components/schemas/Usage'
+    SSEErrorFrame:
+      type: object
+      description: Sent mid-stream instead of an HTTP error; the stream still ends with `[DONE]`.
+      required: [error]
+      properties:
+        error:
+          type: string
+    EmbeddingRequest:
+      type: object
+      required: [input]
+      properties:
+        input:
+          description: One string, or a non-empty array of strings.
+          oneOf:
+            - type: string
+            - type: array
+              minItems: 1
+              items:
+                type: string
+        model:
+          type: string
+          description: Accepted but ignored; the response reports the loaded model.
+    EmbeddingObject:
+      type: object
+      required: [object, index, embedding]
+      properties:
+        object:
+          type: string
+          enum: [embedding]
+        index:
+          type: integer
+          minimum: 0
+        embedding:
+          type: array
+          description: L2-normalised hidden state; empty and non-finite vectors are refused.
+          items:
+            type: number
+    EmbeddingUsage:
+      type: object
+      required: [prompt_tokens, total_tokens]
+      properties:
+        prompt_tokens:
+          type: integer
+          minimum: 0
+        total_tokens:
+          type: integer
+          minimum: 0
+    EmbeddingResponse:
+      type: object
+      required: [object, data, model, usage]
+      properties:
+        object:
+          type: string
+          enum: [list]
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/EmbeddingObject'
+        model:
+          type: string
+          description: The model this process loaded, not the request's `model` value.
+        usage:
+          $ref: '#/components/schemas/EmbeddingUsage'
