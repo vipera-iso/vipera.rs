@@ -916,38 +916,43 @@ impl CpuBackend {
         let tokens = context.new_tokens;
         let first = context.first_position;
         let kv = std::mem::take(&mut context.kv);
-        let mut logits = Vec::new();
-        let mut start = 0;
-        while start < tokens.len() {
-            let end = (start + prefill_chunk()).min(tokens.len());
-            let mut entries: Vec<BatchEntry<'_>> = (start..end)
-                .map(|index| BatchEntry {
-                    tokens: context.tokens,
-                    new_tokens: &tokens[index..index + 1],
-                    first_position: first + index as u32,
-                    block_table: context.block_table,
-                    tokens_per_block: context.tokens_per_block,
-                    bytes_per_token: context.bytes_per_token,
-                })
-                .collect();
-            let need_logits = end == tokens.len();
-            let results = self.run_batch(
-                &mut BatchContext {
-                    kv: &mut *kv,
-                    entries: &mut entries,
-                },
-                need_logits,
-                need_logits,
-            )?;
-            if need_logits {
-                // The projection only runs for the final chunk; intermediate
-                // chunk logits are computed nowhere and would be discarded.
-                logits = results.into_iter().next_back().unwrap_or_default();
+        // Restore the buffer before any `?` can propagate: the caller keeps its context across
+        // steps, and a failed chunk must not leave it holding the empty slice `take` left behind.
+        let outcome: Result<Vec<f32>, ViperaError> = (|| {
+            let mut logits = Vec::new();
+            let mut start = 0;
+            while start < tokens.len() {
+                let end = (start + prefill_chunk()).min(tokens.len());
+                let mut entries: Vec<BatchEntry<'_>> = (start..end)
+                    .map(|index| BatchEntry {
+                        tokens: context.tokens,
+                        new_tokens: &tokens[index..index + 1],
+                        first_position: first + index as u32,
+                        block_table: context.block_table,
+                        tokens_per_block: context.tokens_per_block,
+                        bytes_per_token: context.bytes_per_token,
+                    })
+                    .collect();
+                let need_logits = end == tokens.len();
+                let results = self.run_batch(
+                    &mut BatchContext {
+                        kv: &mut *kv,
+                        entries: &mut entries,
+                    },
+                    need_logits,
+                    need_logits,
+                )?;
+                if need_logits {
+                    // The projection only runs for the final chunk; intermediate
+                    // chunk logits are computed nowhere and would be discarded.
+                    logits = results.into_iter().next_back().unwrap_or_default();
+                }
+                start = end;
             }
-            start = end;
-        }
+            Ok(logits)
+        })();
         context.kv = kv;
-        Ok(logits)
+        outcome
     }
 
     /// Every position's logits from one batched pass over `context.new_tokens`.
@@ -1531,6 +1536,8 @@ impl ForwardPass for CpuBackend {
                 bytes_per_token: context.bytes_per_token,
             })
             .collect();
+        // Bind the result before restoring: a failed batch must hand the caller's buffer back, not
+        // the empty slice `take` left behind.
         let results = self.run_batch(
             &mut BatchContext {
                 kv: &mut *kv,
@@ -1538,9 +1545,9 @@ impl ForwardPass for CpuBackend {
             },
             true,
             false,
-        )?;
+        );
         context.kv = kv;
-        Ok(results)
+        results
     }
 }
 
