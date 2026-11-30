@@ -1171,6 +1171,7 @@ fn route(
         }
         ("POST", "/v1/chat/completions") => chat(served, stream, request, started),
         ("POST", "/v1/completions") => completions(served, stream, request, started),
+        ("POST", "/v1/embeddings") => embeddings(served, stream, request),
         ("POST", "/tokenize") => tokenize(served, stream, request),
         ("POST", "/detokenize") => detokenize(served, stream, request),
         ("GET", _) | ("POST", _) | ("PUT", _) | ("DELETE", _) | ("PATCH", _) => {
@@ -1210,6 +1211,157 @@ fn slots_body<F: ForwardPass>(engine: &Engine<F>, router: &Router) -> String {
         ));
     }
     format!(r#"{{"slots":[{}]}}"#, slots.join(","))
+}
+/// A `/v1/embeddings` failure: a bad caller body, or a forward pass that could not run.
+///
+/// The two map to different statuses for the same reason the token routes keep them apart: a
+/// caller can fix a bad `input`, but cannot fix a backend that failed mid-pass.
+#[derive(Debug)]
+enum EmbeddingError {
+    Request(String),
+    Forward(ViperaError),
+}
+
+impl EmbeddingError {
+    fn respond(&self, stream: &mut dyn Transport) -> std::io::Result<u16> {
+        match self {
+            Self::Request(message) => respond_error(stream, 400, "invalid_request", message),
+            Self::Forward(error) => match error {
+                // An id outside the vocabulary is the caller's mistake; everything else is the
+                // backend failing and must not leak its message.
+                ViperaError::Unsupported { .. } | ViperaError::InvalidArgument { .. } => {
+                    respond_error(stream, 422, "invalid_request", &error.to_string())
+                }
+                _ => respond_error(stream, 500, "server_error", "embedding forward pass failed"),
+            },
+        }
+    }
+}
+
+/// Parse `input` as one string or an array of strings. `model` is accepted as a string but the
+/// response always reports the model this process loaded, which is the one that computed the pass.
+fn embedding_inputs(body: &[u8]) -> Result<Vec<String>, EmbeddingError> {
+    let text = std::str::from_utf8(body)
+        .map_err(|_| EmbeddingError::Request("body is not UTF-8".to_owned()))?;
+    let json = Json::parse(text).map_err(EmbeddingError::Request)?;
+    if let Some(model) = json.get("model")
+        && model.as_str().is_none()
+    {
+        return Err(EmbeddingError::Request(
+            "\"model\" must be a string".to_owned(),
+        ));
+    }
+    let input = json
+        .get("input")
+        .ok_or_else(|| EmbeddingError::Request("\"input\" is required".to_owned()))?;
+    let texts = match input {
+        Json::String(value) => vec![value.clone()],
+        Json::Array(items) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| EmbeddingError::Request("input[] must be a string".to_owned()))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => {
+            return Err(EmbeddingError::Request(
+                "\"input\" must be a string or an array of strings".to_owned(),
+            ));
+        }
+    };
+    if texts.is_empty() {
+        return Err(EmbeddingError::Request(
+            "\"input\" must not be an empty array".to_owned(),
+        ));
+    }
+    Ok(texts)
+}
+
+/// L2-normalise one hidden-state row into a JSON array. A non-finite hidden state is refused:
+/// `NaN` and `inf` are not JSON and would break clients parsing the response.
+fn embedding_vector(hidden: &[f32]) -> Result<String, EmbeddingError> {
+    if hidden.is_empty() {
+        return Err(EmbeddingError::Forward(ViperaError::internal(
+            "the forward pass returned an empty hidden state",
+        )));
+    }
+    let mut sum = 0.0_f32;
+    for &value in hidden {
+        if !value.is_finite() {
+            return Err(EmbeddingError::Forward(ViperaError::internal(
+                "the forward pass returned a non-finite hidden state",
+            )));
+        }
+        sum += value * value;
+    }
+    let norm = sum.sqrt();
+    let values: Vec<String> = hidden
+        .iter()
+        .map(|value| {
+            let scaled = if norm > 0.0 { *value / norm } else { *value };
+            format!("{scaled}")
+        })
+        .collect();
+    Ok(format!("[{}]", values.join(",")))
+}
+
+/// The OpenAI embedding envelope, with one entry per input in request order.
+fn embeddings_json(model: &str, vectors: &[String], prompt_tokens: usize) -> String {
+    let data: Vec<String> = vectors
+        .iter()
+        .enumerate()
+        .map(|(index, vector)| {
+            format!(r#"{{"object":"embedding","index":{index},"embedding":{vector}}}"#)
+        })
+        .collect();
+    format!(
+        r#"{{"object":"list","data":[{}],"model":{},"usage":{{"prompt_tokens":{prompt_tokens},"total_tokens":{prompt_tokens}}}}}"#,
+        data.join(","),
+        quote(model)
+    )
+}
+
+fn embeddings_body(served: &Served, body: &[u8]) -> Result<String, EmbeddingError> {
+    let texts = embedding_inputs(body)?;
+    let mut encoded = Vec::with_capacity(texts.len());
+    for text in &texts {
+        let ids = served
+            .tokenizer
+            .encode(text)
+            .map_err(EmbeddingError::Forward)?;
+        if ids.is_empty() {
+            return Err(EmbeddingError::Request(
+                "each input must encode to at least one token".to_owned(),
+            ));
+        }
+        encoded.push(ids);
+    }
+    let prompt_tokens: usize = encoded.iter().map(Vec::len).sum();
+    let mut engine = served.engine.lock().map_err(|_| {
+        EmbeddingError::Forward(ViperaError::internal("the engine lock was poisoned"))
+    })?;
+    let forward = engine.forward_mut();
+    let mut vectors = Vec::with_capacity(encoded.len());
+    for ids in &encoded {
+        let hidden = forward.embeddings(ids).map_err(EmbeddingError::Forward)?;
+        vectors.push(embedding_vector(&hidden)?);
+    }
+    Ok(embeddings_json(&served.model, &vectors, prompt_tokens))
+}
+
+fn embeddings(
+    served: &Served,
+    stream: &mut dyn Transport,
+    request: &Request,
+) -> std::io::Result<u16> {
+    match embeddings_body(served, &request.body) {
+        Ok(body) => {
+            respond(stream, 200, "OK", "application/json", &body)?;
+            Ok(200)
+        }
+        Err(error) => error.respond(stream),
+    }
 }
 
 /// A token-route failure: either the caller sent the wrong shape, or the model's tokenizer refused
@@ -1344,6 +1496,7 @@ fn endpoint_name(path: &str) -> &'static str {
     match path {
         "/v1/chat/completions" => "chat_completions",
         "/v1/completions" => "completions",
+        "/v1/embeddings" => "embeddings",
         "/tokenize" => "tokenize",
         "/detokenize" => "detokenize",
         "/slots" => "slots",
@@ -1614,6 +1767,113 @@ mod tests {
     }
 
     #[test]
+    fn embedding_inputs_accept_one_string_and_an_array_of_strings() {
+        assert_eq!(
+            embedding_inputs(r#"{"input":"Xin chào"}"#.as_bytes()).expect("one string"),
+            vec!["Xin chào".to_owned()]
+        );
+        assert_eq!(
+            embedding_inputs(br#"{"input":["a","b"],"model":"ignored"}"#).expect("array"),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn embedding_inputs_refuse_wrong_shapes_and_trailing_data() {
+        let bodies: [&[u8]; 7] = [
+            br#"{}"#,
+            br#"{"input":42}"#,
+            br#"{"input":["a",7]}"#,
+            br#"{"input":[]}"#,
+            br#"{"input":"a"} trailing"#,
+            br#"{"input":"a","model":7}"#,
+            &[0xff],
+        ];
+        for body in bodies {
+            let error = embedding_inputs(body).expect_err("bad embeddings body");
+            assert!(matches!(error, EmbeddingError::Request(_)), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn embedding_vector_is_l2_normalised_and_refuses_non_finite_values() {
+        assert_eq!(embedding_vector(&[3.0, 4.0]).expect("3-4-5"), "[0.6,0.8]");
+        assert_eq!(
+            embedding_vector(&[0.0, 0.0]).expect("zero vector"),
+            "[0,0]",
+            "a zero row stays zero instead of dividing by zero"
+        );
+        assert_eq!(
+            Json::parse(&embedding_vector(&[1.0, -2.0, 0.5]).expect("finite"))
+                .expect("JSON")
+                .as_array()
+                .expect("array")
+                .len(),
+            3,
+            "every hidden value is emitted"
+        );
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                embedding_vector(&[1.0, value]).is_err(),
+                "{value} is not JSON"
+            );
+        }
+        assert!(
+            embedding_vector(&[]).is_err(),
+            "no hidden state is a backend error"
+        );
+    }
+
+    #[test]
+    fn embeddings_json_has_the_openai_shape_and_request_order() {
+        let body = embeddings_json("test-model", &["[0.6,0.8]".to_owned(), "[1]".to_owned()], 9);
+        let parsed = Json::parse(&body).expect("response JSON");
+        assert_eq!(parsed.get("object").and_then(Json::as_str), Some("list"));
+        assert_eq!(
+            parsed.get("model").and_then(Json::as_str),
+            Some("test-model")
+        );
+        let usage = parsed.get("usage").expect("usage");
+        assert_eq!(usage.get("prompt_tokens").and_then(Json::as_f64), Some(9.0));
+        assert_eq!(usage.get("total_tokens").and_then(Json::as_f64), Some(9.0));
+        let data = parsed.get("data").and_then(Json::as_array).expect("data");
+        assert_eq!(data.len(), 2);
+        for (index, item) in data.iter().enumerate() {
+            assert_eq!(item.get("object").and_then(Json::as_str), Some("embedding"));
+            assert_eq!(item.get("index").and_then(Json::as_f64), Some(index as f64));
+            assert!(
+                item.get("embedding")
+                    .and_then(Json::as_array)
+                    .is_some_and(|vector| !vector.is_empty()),
+                "entry {index} carries a vector"
+            );
+        }
+        assert_eq!(
+            data[0]
+                .get("embedding")
+                .and_then(Json::as_array)
+                .expect("first vector")
+                .len(),
+            2,
+            "first input keeps its own vector"
+        );
+        assert_eq!(
+            data[1]
+                .get("embedding")
+                .and_then(Json::as_array)
+                .expect("second vector")
+                .len(),
+            1,
+            "second input keeps its own vector"
+        );
+    }
+
+    #[test]
+    fn the_embeddings_route_has_its_own_metrics_name() {
+        assert_eq!(endpoint_name("/v1/embeddings"), "embeddings");
+    }
+
+    #[test]
     fn a_zero_flag_turns_the_budget_off_and_a_positive_one_sets_it() {
         assert_eq!(
             budget_from_flag(0),
@@ -1881,6 +2141,34 @@ mod tests {
             ),
             (
                 TokenRouteError::Tokenizer(ViperaError::internal("broken")),
+                "HTTP/1.1 500",
+                "server_error",
+            ),
+        ];
+        for (error, status, code) in cases {
+            let mut captured = Captured::default();
+            let returned = error.respond(&mut captured).expect("respond");
+            let response = String::from_utf8(captured.written).expect("ASCII response");
+            assert!(response.starts_with(status), "{response}");
+            let expected_code = format!("\"code\":\"{code}\"");
+            assert!(response.contains(expected_code.as_str()), "{response}");
+            assert_eq!(
+                returned.to_string(),
+                status.rsplit(' ').next().unwrap_or("")
+            );
+        }
+    }
+
+    #[test]
+    fn embedding_errors_map_to_typed_http_responses() {
+        let cases: [(EmbeddingError, &str, &str); 2] = [
+            (
+                EmbeddingError::Request("bad input".to_owned()),
+                "HTTP/1.1 400",
+                "invalid_request",
+            ),
+            (
+                EmbeddingError::Forward(ViperaError::internal("broken")),
                 "HTTP/1.1 500",
                 "server_error",
             ),
