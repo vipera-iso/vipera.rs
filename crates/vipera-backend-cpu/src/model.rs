@@ -4047,6 +4047,22 @@ fn attention_qblock_enabled() -> bool {
     })
 }
 
+/// Whether a lone entry's tile is split across threads by head.
+///
+/// On by default. The split is bit-identical to one worker — a head never reads another head's
+/// scores or accumulators — so unlike `VIPERA_ATTN_DECODE_ENTRY` it costs nothing numerically; the
+/// switch exists so an A/B can put the one-worker arm back in the same binary.
+fn tile_head_split_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VIPERA_ATTN_TILE_HEADS") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    })
+}
+
 /// Whether two entries read the same KV view, which is what lets one traversal serve both of them.
 fn same_kv(a: &KvRead<'_>, b: &KvRead<'_>) -> bool {
     std::ptr::eq(a.storage, b.storage)
@@ -4092,7 +4108,13 @@ fn attend_runs(
         first = end;
     }
     if runs.len() == 1 {
-        let workers = quant::max_threads().min(entries.div_ceil(QBLOCK)).max(1);
+        // One entry is one query row, so an entry split hands the tile one worker. Its heads are
+        // what divides, and `attend_rows_shared` takes that axis when `entries == 1`.
+        let workers = if entries == 1 {
+            quant::max_threads().min(physical_cores()).max(1)
+        } else {
+            quant::max_threads().min(entries.div_ceil(QBLOCK)).max(1)
+        };
         return attend_rows_shared(q, kv, positions, layer, shape, out, workers);
     }
     let cap = quant::max_threads().max(1);
@@ -4192,11 +4214,29 @@ fn attend_rows_shared(
     // One worker per tile of queries: the tile is what shares a decode of the history, so a split
     // inside one would hand two workers the same rows to decode.
     let blocks = entries.div_ceil(Q_TILE);
-    let workers = workers.min(blocks).max(1);
+    // A lone entry has nothing to split by entry, but its heads are independent through the whole
+    // tile: the score GEMM, the softmax and the value fold all run per head on the same decoded
+    // rows, so a head split computes exactly the bits one worker does
+    // (`qblock_head_split_is_bit_identical_to_one_worker`). `VIPERA_ATTN_TILE_HEADS=0` keeps the one
+    // worker, which is what the switch is for.
+    let split_heads = entries == 1 && workers > 1 && tile_head_split_enabled();
+    let workers = if split_heads {
+        workers.min(heads).max(1)
+    } else {
+        workers.min(blocks).max(1)
+    };
 
     let group = shape.heads / shape.kv_heads.max(1);
-    let run = |first: usize, end: usize, slot_out: &mut [f32]| -> Result<(), ViperaError> {
+    let run = |first: usize,
+               end: usize,
+               hf: usize,
+               hl: usize,
+               slot_out: &mut [f32]|
+     -> Result<(), ViperaError> {
         let rows = end - first;
+        // A worker owns `hf..hl` of every row, so its output row is `hn * head_dim` wide. A whole
+        // set of heads is `0..heads`, which is what an entry-split worker takes.
+        let hn = hl - hf;
         let mut m = vec![f32::NEG_INFINITY; rows * heads];
         let mut d = vec![0.0_f32; rows * heads];
         let mut o = vec![0.0_f32; rows * query];
@@ -4226,8 +4266,8 @@ fn attend_rows_shared(
             // A run's positions increase, so the tile's last one has its longest history.
             let history = positions[first + tile_end - 1];
             for kv_head in 0..kv_heads {
-                let head_first = (kv_head * group).min(heads);
-                let head_last = ((kv_head + 1) * group).min(heads);
+                let head_first = (kv_head * group).min(heads).max(hf);
+                let head_last = ((kv_head + 1) * group).min(heads).min(hl);
                 if head_first >= head_last {
                     continue;
                 }
@@ -4391,16 +4431,16 @@ fn attend_rows_shared(
         }
 
         for slot in 0..rows {
-            for head in 0..heads {
+            for head in hf..hl {
                 let at = slot * heads + head;
+                let dst =
+                    &mut slot_out[slot * hn * head_dim + (head - hf) * head_dim..][..head_dim];
                 if d[at] == 0.0 {
                     // Every tile was skipped: the row saw nothing.
-                    let dst = &mut slot_out[slot * query + head * head_dim..][..head_dim];
                     dst.fill(0.0);
                     continue;
                 }
                 let inverse = 1.0 / d[at];
-                let dst = &mut slot_out[slot * query + head * head_dim..][..head_dim];
                 for (out, value) in dst.iter_mut().zip(&o[at * head_dim..(at + 1) * head_dim]) {
                     *out = *value * inverse;
                 }
@@ -4410,7 +4450,30 @@ fn attend_rows_shared(
     };
 
     if workers == 1 {
-        return run(0, entries, out);
+        return run(0, entries, 0, heads, out);
+    }
+
+    if split_heads {
+        let mut cursor: &mut [f32] = out;
+        let mut jobs = Vec::with_capacity(workers);
+        for part in 0..workers {
+            let hf = heads * part / workers;
+            let hl = heads * (part + 1) / workers;
+            let (slot, rest) = cursor.split_at_mut((hl - hf) * head_dim);
+            cursor = rest;
+            jobs.push((hf, hl, slot));
+        }
+        let results: Vec<Result<(), ViperaError>> = thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .into_iter()
+                .map(|(hf, hl, slot)| scope.spawn(move || run(0, entries, hf, hl, slot)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a qblock attention worker panicked"))
+                .collect()
+        });
+        return results.into_iter().collect();
     }
 
     let mut jobs: Vec<(usize, usize, &mut [f32])> = Vec::with_capacity(workers);
@@ -4428,7 +4491,7 @@ fn attend_rows_shared(
     let results: Vec<Result<(), ViperaError>> = thread::scope(|scope| {
         let handles: Vec<_> = jobs
             .into_iter()
-            .map(|(first, end, slot)| scope.spawn(move || run(first, end, slot)))
+            .map(|(first, end, slot)| scope.spawn(move || run(first, end, 0, heads, slot)))
             .collect();
         handles
             .into_iter()
@@ -6478,6 +6541,55 @@ mod tests {
                 let v: Vec<f32> = (0..width).map(|_| next()).collect();
                 kv.write(position, layer, shape, &k, &v).expect("write");
             }
+        }
+    }
+
+    /// A lone entry's tile split by head against the same call on one worker: byte for byte. A
+    /// head's score GEMM, softmax and value fold never read another head, so the split only decides
+    /// which thread does the same arithmetic.
+    #[test]
+    fn qblock_head_split_is_bit_identical_to_one_worker() {
+        let shape = AttnShape {
+            heads: 12,
+            kv_heads: 2,
+            head_dim: 128,
+        };
+        let positions = 700_usize;
+        let tokens_per_block = 16;
+        let table: Vec<u32> = (0..positions.div_ceil(tokens_per_block) as u32).collect();
+        let mut storage = Vec::new();
+        filled_kv(
+            &mut storage,
+            KvLayout::F16,
+            shape,
+            tokens_per_block,
+            &table,
+            positions,
+        );
+        let width = shape.kv_heads * shape.head_dim;
+        let bytes_per_token = 2 * 2 * KvLayout::F16.bytes_per_row(width);
+        let kv = KvView {
+            storage: &mut storage,
+            table: &table,
+            tokens_per_block,
+            bytes_per_token,
+            layout: KvLayout::F16,
+        };
+        let query = shape.heads * shape.head_dim;
+        let q: Vec<f32> = (0..query)
+            .map(|at| ((at * 13 % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let mut one = vec![0.0_f32; query];
+        {
+            let read = [KvRead::of(&kv)];
+            attend_rows_shared(&q, &read, &[positions], 0, shape, &mut one, 1).expect("one worker");
+        }
+        for workers in [2_usize, 3, 8] {
+            let mut many = vec![0.0_f32; query];
+            let read = [KvRead::of(&kv)];
+            attend_rows_shared(&q, &read, &[positions], 0, shape, &mut many, workers)
+                .expect("head split");
+            assert_eq!(one, many, "workers = {workers}");
         }
     }
 

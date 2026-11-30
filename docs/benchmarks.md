@@ -5954,3 +5954,383 @@ on the KV tile order, not on how many queries share the pass), which is why it w
 `KV_TILE` arm does change the accumulation order and would have needed its own NLL row had it won.
 
 Branch `perf/tiled-a-parity`.
+
+## H1 integer epilogue on the per-256 band — below the gate — 2026-11-29
+
+Branch `perf/epilogue-int` from `9a90365`, switch `VIPERA_EPI_INT` (default off, `env_truthy`), wired
+only into `q4k_matvec_tiled_range_a`, so `VIPERA_TILED_A=1` is required to reach it. The i32
+accumulator takes the 6-bit weight scale through `vpmulld`; the min term stays in float; the float
+epilogue collapses to one `cvt`+`fma` per `(row, 256 block)`. The new
+`q4k_int_epilogue_matches_the_scalar_definition` pins that path by `to_bits`; `cargo check`,
+`cargo fmt --check` and `cargo test -p vipera-backend-cpu --lib` are clean (145 passed).
+
+Ceiling probe on the same tree (`VIPERA_EPI_PROBE`, test-only, default off): kernel **1.336 / 1.346 /
+1.404x** on my re-run (agent: 1.357 / 1.305 / 1.383x; switch-unset control 0.999x). That is an upper
+bound — the probe also cuts the loop-carried `facc` dependency.
+
+NLL, six fixed 6000-byte texts, `VIPERA_TILED_A=1`, EPI_INT off vs on, two deterministic repeats:
+`t1 −0.001898 · t2 +0.002300 · t3 +0.001870 · t4 +0.000240 · t5 −0.002601 · t6 +0.009696` nats.
+The pre-set `±0.003 nats/text` gate fails on t6. The owner explicitly accepted that delta as inside
+the already-signed `+0.45..0.69%` numeric envelope and ordered B7 to run rather than weakening a
+check silently.
+
+Chunk, 337-token prompt, `generate --max-tokens 1 --json`, `micros.compute`, 8T pinned
+`taskset -c 0-7`, five alternating pairs with the order reversed, `VIPERA_TILED_A=1` on **both**
+arms so only the epilogue differs:
+
+| pair | EPI_INT=0 (s) | EPI_INT=1 (s) | on/off |
+|---|---:|---:|---:|
+| 1 | 1.626385 | 1.665660 | 1.0242 |
+| 2 | 1.681377 | 1.572066 | 0.9350 |
+| 3 | 1.660281 | 1.606452 | 0.9676 |
+| 4 | 1.667107 | 1.624859 | 0.9747 |
+| 5 | 1.776785 | 1.763885 | 0.9927 |
+
+Median off **1.667107 s**, on **1.624859 s**, ratio **0.9747 = −2.53%** with 4/5 pairs faster.
+That is under the ≥3% gate and inside this machine's ±3% noise, so **no PR**. Codegen gate note:
+`objdump_gate.py` on `q4k_tiled_matvec_worker::<128>` is not applicable to this AVX-512 band —
+baseline `zmm=537`, vector stack `st=11 ld=10`; EPI_INT `zmm=718`, `st=13 ld=10`, plus 9 `vpmulld`
+and 9 `vpaddd`. The script's `zmm=0` rule targets a different, 256-bit kernel.
+
+Conclusion: one-op-per-256 collapse is worth ~2.5% of a chunk end-to-end, not the **+26..31% chunk**
+upper bound derived in this section as `(1.34–1.40x − 1) × 0.765` q4k share (`taskset -c 0-7
+VIPERA_THREADS=8 VIPERA_EPI_PROBE=1 cargo test --release -p vipera-backend-cpu --lib -- --ignored
+--nocapture q4k_tiled_batch128_throughput`, agent + controller re-run above). The older 1.24..1.36x
+probe in ADR-005 §5 implied +18..28% on a different tree and is not the number quoted here.
+Toolchain for this window: `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, commit `9a90365`.
+Branch closed. Next hypotheses were OE-1 (dual-int8 rows) and IK-1 (`Q8_1_R8` staging), both since
+closed at their own pre-code probes.
+
+## W-3 Q6_K integer epilogue — the probe's −7.4% does not transfer — 2026-11-29
+
+Branch `perf/q6k-epi-int`, switch `VIPERA_Q6K_EPI_INT` (default off, `env_truthy`). The six-bit weight
+scale moves into the i32 accumulator; two 16-value groups sharing one activation scale are summed
+before one `cvt`+`fma`, i.e. **eight** float steps per `(row, 256 block)`, not one. Q6_K has no min
+term — the +32 bias stays in i32. OFF keeps the original per-group float statements. New test
+`q6k_int_epilogue_matches_the_scalar_definition` compares by `to_bits`; 145 tests pass, fmt/check/
+clippy clean.
+
+B5: `objdump_gate.py` on `q6k_matvec_tiled_range::<128>` is not applicable to this AVX-512 kernel
+(baseline `zmm=305`, vector stack `st=2 ld=2`; new `zmm=604`, `st=4 ld=2`, +9 `vpmulld`), same
+class of gate note as H1.
+
+B6, six fixed 6000-byte texts (`vipera score --json`, 8T pinned), off → on:
+`t1 −0.002959 · t2 +0.001577 · t3 −0.000390 · t4 −0.001451 · t5 −0.000366 · t6 −0.003464` nats.
+No regression; t6 improves. Gate passed.
+
+B7, 337-token prompt, `generate --max-tokens 1 --json`, `micros.compute`, 8T pinned, five
+alternating pairs with reversed order, no other switch changed:
+
+| pair | off (s) | on (s) | on/off |
+|---|---:|---:|---:|
+| 1 | 1.537925 | 1.550471 | 1.0082 |
+| 2 | 1.601559 | 1.561918 | 0.9752 |
+| 3 | 1.575047 | 1.562972 | 0.9923 |
+| 4 | 1.568017 | 1.569741 | 1.0011 |
+| 5 | 1.598231 | 1.598140 | 0.9999 |
+
+Median paired ratio **0.99994 (−0.01%)**, ratio of medians 1.575047 → 1.562972 (−0.77%), 3/5 pairs
+faster. Under the ≥3% gate, inside noise — **no PR**. The probe's 1.173x / −7.4% came from a
+cache-hot B=16 kernel bench; the engine runs B=128 and the real path adds 16 `vpmulld` plus two
+coefficient tables. Same lesson as H1: a probe that deletes arithmetic prices an upper bound, not
+a delivered gain. Toolchain `rustc 1.99.1`, commit `9a90365`.
+
+## IK-2 `_R4` in-place Q4_K repack — 5.4% slower — 2026-11-29
+
+Branch `perf/q4k-r4-inplace`, switch `VIPERA_Q4K_R4` (default off, `env_truthy`), load-time
+permutation of each four-row group into the ik `_R4` plane order (8 f16 d/dmin, `scales_h`,
+`scales_l`, 512 quant bytes), decoded in the band by fixed shifts instead of `get_scale_min_k4`.
+Same 144 B/row, no GGUF type, no on-disk format. OFF passes `None` and restores the byte-identical
+GGUF path. Bit-identity is proven two ways: `q4k_r4_band_is_bit_identical_to_the_gguf_band` (5
+shapes incl. odd rows, `to_bits`) and `q4k_r4_repack_is_a_pure_byte_permutation` (inverse
+reconstruction byte-for-byte); both pass in release with the switch on. The 100-prompt end-to-end
+comparison was **not run** — not claimed.
+
+B5: gate not applicable to the AVX-512 band; relative to baseline `zmm=537` unchanged, vector stack
+`st 11→12 ld 10→12`, branches 140→308 (both arms compiled in), 45 new `vpextrd` from the
+fixed-shift decode.
+
+B7, 337-token prompt, `generate --max-tokens 1 --json`, `micros.compute`, 8T pinned, five
+alternating pairs, no other switch changed (`VIPERA_TILED_A` off — it would bypass the repacked band):
+
+| pair | off (s) | on (s) | on/off |
+|---|---:|---:|---:|
+| 1 | 1.498799 | 1.586814 | 1.0587 |
+| 2 | 1.529898 | 1.579014 | 1.0321 |
+| 3 | 1.514655 | 1.622933 | 1.0715 |
+| 4 | 1.534554 | 1.604865 | 1.0458 |
+| 5 | 1.546000 | 1.629447 | 1.0540 |
+
+Median paired ratio **1.05398 = +5.4% slower**, 5/5 pairs slower — decisively under no gate.
+The pre-code probe's 10.94% scale share was an optimistic ceiling (constant scales let LLVM fold two
+int→f32 conversions, exceeding the 8.8% measured for the *whole* unpack), and this kernel uses
+16-byte rather than ik's 32-byte loads. No PR. Toolchain `rustc 1.99.1`, commit `9a90365`.
+
+## Where the prefill gap actually is: per-MAC density, not bytes — 2026-11-30
+
+Attribution run, no source change. Box: i5-11300H (4C/8T), governor `powersave`, `taskset -c 0-7`,
+`VIPERA_THREADS=8`, Qwen2.5-1.5B Q4_K_M, binary from `9a90365`, `rustc 1.99.1`, commit `204f7bc`.
+ik_llama.cpp `1180df7`, `llama-bench -p 512 -n 0 -t 8 -r 1 -ngl 0`.
+
+**Work per token, from the GGUF rather than assumed** (`gguf` reader over the same file):
+applied matmul params **1310.3 M**/token → **2.622 GFLOP/token** (`token_embd` 233.4 M is a row
+lookup, `output.weight` 233.4 M is projected only for the final position). Per 128-token chunk: Q4_K 284.7 GFLOP, Q6_K 50.7 GFLOP, total 335.4.
+
+**Phase split, 511-token prompt, `VIPERA_PROFILE_STEP=1`, 3 runs (median chunk = 560 ms):**
+
+| phase | ms/chunk | GFLOP/chunk | GFLOPS | share of time |
+|---|---:|---:|---:|---:|
+| q4_k band | 418 | 284.7 | **681** | 75% |
+| q6_k band | 98 | 50.7 | **517** | 18% |
+| attention | 24 | — | — | 4% |
+| rope/kv_write/elem/proj/rest | 20 | — | — | 4% |
+| chunk | 560 | 335.4 | **599** | |
+
+**Machine ceiling, measured** (`/tmp/peak_dpbusd.c`: 8 independent `vpdpbusd` ymm accumulators on
+constant registers, 40 M×8 per thread, so this is the pure register peak, no loads):
+
+| threads | GFLOPS |
+|---:|---:|
+| 1 | 190 |
+| 4 | 630–683 |
+| 8 | 742–759 |
+
+**Paired A/B in one window** (the box drifts ~15% between windows; both engines lost ~15% against
+the numbers recorded on 2026-11-29, so only the ratio is usable):
+
+| pair | vipera pp512 | ik pp512 | ik/vipera |
+|---|---:|---:|---:|
+| 1 | 188.5 | 220.3 | 1.168 |
+| 2 | 186.4 | 223.8 | 1.200 |
+| 3 | 187.9 | 223.2 | 1.188 |
+
+Median **1.188x**. Whole-engine: vipera **493 GFLOPS**, ik **585 GFLOPS**, peak 742.
+
+**What the gap is made of.** Bytes are idle: one 128-token chunk streams 1110.8 MB (all weights
+once) in 0.56 s = **2.0 GB/s** against a ~40 GB/s read ceiling, so the chunk is pure ALU and batch
+size, prefetch and byte-focused repacks cannot move it. In same-window scale (our chunk at ik's
+speed = 678 ms, q4_k 506, q6_k 119, other 53):
+
+1. **q6_k runs at 57% of peak against q4_k's 76%** → 4.3% of a chunk if it reached q4_k's rate.
+   The Q6_K tiled path is the least efficient kernel in the chunk.
+2. **Non-matmul phases are 8% of the chunk and 0 GFLOP** → ~3.5% if ik's overhead is half of ours.
+3. **The rest, ~11 points, is q4_k instruction density**: the same MACs, ~10% more instructions per
+   MAC. ik's whole engine sits at 79% of peak, so its q4_k is above that; ours is at 76%.
+
+Thread scaling says SMT is already used: our engine is 1.30x faster on 8 threads than on 4
+(8T/4T = 0.761 / 0.768 / 0.772 / 0.778 over four alternating pairs), while the register-only loop
+gains only 1.11x — so nothing is being left by "the second thread is idle".
+
+**What this closes.** The gap is not bandwidth, not batch, not a due-to-SMT scheduling loss, and not
+a phase that can be skipped. Epilogue arithmetic was the cheapest thing to try and it is now
+measured at ~0 three times (H1 −2.5%, W-3 −0.01%, IK-2 slower); this section says why: the kernel
+was already at 76% of a peak that only a register-only loop reaches.
+
+**What survives.** The one structural difference nobody has isolated is the *load* count in the
+band. IK-2 bundled a `qs` 4-row interleave with a fixed-shift scale decode, and its own B5 blamed
+the 45 `vpextrd`; the `qs` sharing half was never measured on its own. That is the next candidate,
+and it needs a no-op probe first (`bench_q4k_schedule_probe`-style) under the usual 3% rule.
+
+## Attention tile "cheaper per row" (imported patch) — no gain on this machine — 2026-11-30
+
+Patch delivered from another agent (`vipera-attention-tile.patch`, code hunks only; its README row and
+ledger section were **not** taken). Branch `perf/attn-tile-rows` from `6bfea5a`, one commit. Changes
+`model.rs` + `simd.rs`: for a tile narrower than four query rows it stacks one KV head's query heads
+into one GEMM (`BATCH_HEADS_BELOW = 4`), decodes V with AVX-512 and K through a 16x16 register
+transpose, and uses a vector softmax max. `cargo build --release`, `cargo fmt --check` and
+`cargo clippy -D warnings` clean; `cargo test -p vipera-backend-cpu --release --lib` **149 passed**
+(the four new bit-exactness tests included: batched-group GEMM = per-head, transposed K decode = the
+strided store, `gemm` = the fused chain, `max_of` = the scalar fold).
+
+**The claim was measured against the wrong baseline.** The patch reports "decode row 3.0–3.4x
+faster"; on this box that is `tile-batched / tile-per-head`, and the **serial** path was already
+faster than either. `decode_tile_vs_serial_at_depth`, i5-11300H, 8 threads pinned:
+
+| history | tile batched | tile per-head | serial | batched vs serial |
+|---:|---:|---:|---:|---:|
+| 1024 | 4.8 ms/token | 9.1 | 4.3 | +12% slower |
+| 4096 | 20.5 | 38.0 | 18.8 | +9% slower |
+| 8192 | 45.5 | 81.0 | 42.6 | +7% slower |
+| 32768 | 197.9 | 338.7 | 185.3 | +7% slower |
+
+**In the engine it is noise.** 4096-token prompt, ctx 8192, 8T pinned, `VIPERA_PROFILE_STEP=1`,
+first decode step (attention is 65% of it):
+
+| build | step | attention |
+|---|---:|---:|
+| unpatched `6bfea5a` | 94.6 / 95.0 ms | 63.2 / 63.7 ms |
+| patch | 95.3 / 96.7 ms | 61.8 / 64.7 ms |
+
+The harness' per-layer figure (0.73 ms) is 3x below what the engine spends on attention at 4096
+(~2.25 ms/layer), so its ratios never modelled this path and were never going to transfer. Prefill is
+untouched by construction: `BATCH_HEADS_BELOW = 4` never fires at the 32-row prefill tile.
+
+**Why it is not merged:** no gain here, and it carries no production switch — the "off" arm is
+`#[cfg(test)]` only, so the repo's fallback rule (`vipera-perf-loop` §1.3) has no exit. Branch kept
+for the record; nothing in the tree's defaults changed.
+
+## Decode attention at B=1 takes the tile and one thread — 2026-11-30
+
+Not a change, a reading, after importing the attention-tile patch made the decode numbers not add up.
+Qwen2.5-1.5B Q4_K_M, i5-11300H, 8 logical CPUs, `VIPERA_PROFILE_STEP=1`, 4096-token prompt,
+ctx 8192, first decode step (`this pass`):
+
+| threads | attention | step |
+|---:|---:|---:|
+| 1 | 55.9 / 57.2 ms | 145.3 / 147.8 |
+| 8 | 61.2 / 63.0 | 93.2 / 96.5 |
+
+Attention does not move with `VIPERA_THREADS`: **decode attention is single-threaded here**, and the
+8-thread `step` gain is all matvec. The cause is the dispatch, not a lost thread: a decode pass is
+one entry, `attend_runs` finds one run, and hands it `workers = max_threads().min(1.div_ceil(QBLOCK))`
+= 1 (`model.rs`, `attend_runs`). The tile kernel it then runs splits its KV walk by *entries*, so with
+one entry there is nothing to split. `VIPERA_ATTN_GEMM=0` (per-entry path, `attention_streaming_heads`,
+which splits by *heads*) with the same prompt:
+
+| ctx | tile (default) | per-entry | attention | step |
+|---:|---:|---:|---:|---:|
+| 1024 | 15.5 / 16.4 ms | 3.4 / 3.8 | −77% | 44.2 → 34.5 (−22%) |
+| 4096 | 61.2 / 63.0 | 8.2 / 8.6 | −86% | 94.9 → 37.9 (−60%) |
+
+40 greedy tokens at 4096 are the same text on both paths, but the two softmax orders are not
+bit-identical (CONSTRAINTS §Rejected, 2026-11-28 row), so this is a numeric-policy decision, not a
+free swap. **Nothing changed in the tree.**
+
+Why the harness that came with the patch read lower than the engine: `decode_tile_vs_serial_at_depth`
+calls `attend_rows_shared` 488 times over the same 4 MB of KV and keeps the best of five, so it
+measures a hot loop; the engine walks the same KV once per layer, cold. Same kernel, 1.36 vs
+2.2 ms/layer. The harness' *ratios* still held — its serial arm is the same one measured above.
+
+## Where the Q6_K tiled band's 43% goes: three instruction streams, not one — 2026-11-30
+
+Branch `perf/q6k-split-probe`, test-only probes (no default touched). Shape 8960x1536, `B = 16`,
+8 copies, one call, `taskset -c 0-7 VIPERA_THREADS=8`, release, best of 3, single-threaded kernel:
+
+| arm | time | vs real |
+|---|---:|---:|
+| real | 23.0 / 23.4 ms | — |
+| unpack skipped (`NO_UNPACK_PROBE`, existing) | 22.0 | 1.08x, **7.4%** |
+| epilogue folded (`NO_EPI_PROBE`, existing) | 19.9 | 1.17x, **14.7%** |
+| weight load + broadcast → constant (`NO_WEIGHT_PROBE` on the Q6_K band, new) | 18.4 / 18.5 | 1.24–1.27x, **~20%** |
+| all three off | 12.7 / 13.1 | 1.79–1.82x, **43–45%** |
+
+The three shares are additive to within noise (7.4 + 14.7 + 20 = 42%, all-off = 43–45%), so the
+missing 43% is **not** one bottleneck: it is three per-`dpbusd` instruction streams of comparable size.
+Each needs a different contract, and none of them is a tighter loop:
+
+1. **6-bit unpack, 7.4%** — removable only by a load-time repack at 256 B per 210-byte block (1.35x the
+   bytes, so it is a traffic trade, ADR-008's problem).
+2. **Epilogue, 14.7%** — four vector ops plus two broadcasts per (row, sub-block); removable by a
+   per-256-block activation scale (`block_q8_K`), which this repo's one-scale-per-32 activations do not
+   allow.
+3. **Scalar weight load + `vpbroadcastd` per `dpbusd`, ~20%** — the same instruction pair already priced
+   at +29–56% for Q4_K (CONSTRAINTS §Rejected, repack row). It is the largest single item here too, and
+   the one with a known shape on the other side: row-contiguous `i8` weights and a vector activation load.
+
+`NO_WEIGHT_PROBE` was previously reachable only from the Q4_K band; `q6k_tile_rows` now takes the same
+test-only flag (`tiled_no_weight()` folds to `false` outside `cfg(test)`). Both probes read a runtime
+bool, so the "real" arm carries one predictable compare per `dpbusd` that the shipped build does not.
+
+## The Q6_K split is instruction issue, not traffic: same shares from 0.3 MB to 11 MB — 2026-11-30
+
+`bench_q6k_working_set_probe`, branch `perf/q6k-l2-probe` on top of the split probe. Same four arms,
+three working sets, `B = 16`, 3 rounds after a warm-up call, single-threaded kernel:
+
+| set | real | unpack | epilogue | weight load+broadcast | all three |
+|---:|---:|---:|---:|---:|---:|
+| 0.32 MB (L2) | 0.073 / 0.075 ms | 8.1 / 11.9% | 17.7 / 20.0% | 24.1 / 24.2% | 52.4 / 54.1% |
+| 1.29 MB (L2) | 0.296 / 0.295 | 9.2 / 7.1% | 17.2 / 16.0% | 24.2 / 22.2% | 52.0 / 50.8% |
+| 11.29 MB (L3) | 2.711 / 2.854 | 10.3 / 9.7% | 17.7 / 17.7% | 22.4 / 26.1% | 52.2 / 54.1% |
+
+The shares are flat across a 35x working-set change, so the 43-45% is **instruction issue and the
+`dpbusd` chain's feed**, not bandwidth: caching the rows removes none of it. The earlier 43% figure was
+taken at 90 MB (8 copies), where DRAM stalls diluted the shares; in cache they are 51-54%, i.e. a
+~2.1x ceiling for all three, not 1.8x. The weight load + broadcast stays the largest single item at
+every size (22-26%), which is the same instruction pair the Q4_K repack row priced at +29-56%.
+
+## The other end of the Q6_K weight share: repacked `i8` rows are 2.46x — 2026-11-30
+
+`bench_q6k_repack_ceiling`, branch `perf/q6k-l2-probe`. Two inner loops over the same 512x1536 x16 work
+(384 `dpbusd` per row on both sides, 16 registers of accumulators, 3 rounds, 8 calls per round):
+
+| loop | ns/row | cycles per `dpbusd` |
+|---|---:|---:|
+| shipped tile: 210-byte block, 6-bit unpack, 4-byte load + `vpbroadcastd` per `dpbusd` | 281.6 / 282.4 / 284.3 | ~2.5 |
+| repacked: 64-byte row-contiguous `i8` weight load against a 64-byte activation load | 114.4 / 114.7 / 115.5 | ~1.04 |
+
+**2.46x**, stable across three runs, at 0.81 MB (L2). The repacked loop sits at ~1 `dpbusd`/cycle, i.e.
+the machine's issue limit for `vpdpbusd`, and pays one 16-lane reduce per row per column.
+
+Read it as a ceiling, not a forecast. The repacked loop has no scales and no unpack in it: a real port
+still needs the Q6_K per-(row, 16-group) coefficient applied somewhere, and the last section priced
+the epilogue at 17-20%. Even so, this is the largest single lever the split probes found, it is the
+same shape llama.cpp's repacked blocks use, and it is what CONSTRAINTS §Rejected's Q4_K repack row
+already points at — for Q4_K the equivalent pair was priced at +29-56%, here the whole restructure is
+worth up to 2.46x. The cost is the same as ADR-008's: 256 bytes of repacked `i8` per 210-byte block,
+1.22x the bytes, traded against a streaming budget that matters for Q4_K's 1112 M parameters but not
+for Q6_K's 198 M.
+
+### 2026-11-30 — a lone entry's tile, split by head (`VIPERA_ATTN_TILE_HEADS`)
+
+Decode at B=1 is one row, so `attend_rows_shared` had one tile and its `workers =
+max_threads().min(entries.div_ceil(32))` was 1: the tile ran on a single thread even with eight. The
+heads inside a tile are independent — a head's score GEMM, its softmax row and its value fold read
+only that head's slice of the same decoded K/V tile — so the workers can split `head_first..head_last`
+instead of the entries. On, by default, `VIPERA_ATTN_TILE_HEADS=0` puts the one-worker arm back.
+
+The split is bit-identical, not an approximation: `qblock_head_split_is_bit_identical_to_one_worker`
+runs the same call at 2, 3 and 8 workers and compares the output slices with `assert_eq!` on `f32`,
+and a 40-token greedy run is the same text as the one-worker arm. That is the difference from
+`VIPERA_ATTN_DECODE_ENTRY`, which dispatches to the per-entry path and is 2.25x but is only within
+rounding, so it fails the batch parity tests and stays off.
+
+i5-11300H, `VIPERA_THREADS=8`, ctx 8192, five interleaved pairs (step ms, switch off → on):
+
+| pair | off | on | ratio |
+|---|---:|---:|---:|
+| 1 | 90.37 | 58.90 | 1.534x |
+| 2 | 90.80 | 58.30 | 1.558x |
+| 3 | 93.00 | 58.26 | 1.596x |
+| 4 | 96.15 | 64.74 | 1.485x |
+| 5 | 97.46 | 62.24 | 1.566x |
+
+Median **1.55x** on the step, attention 59-65 ms → 28-32 ms. Contexts: 1024 step 46.5 → 39.6
+(attn 17.1 → 9.1), 4096 step 94.3 → 63.9 (attn 63.0 → 30.6).
+
+It is not the per-entry path's 2.25x because every head-split worker still decodes the K/V tile for
+its own head range — two KV heads over eight workers means the rows are decoded four times over —
+and one query row per GEMM is the tile's worst shape. Sharing the decode across workers while
+keeping the split (a per-kv-head broadcast tile) is the next lever here.
+### 2026-11-30 — a live repack of the unpack, Q6_K and Q4_K (`VIPERA_Q6K_REPACK`, `VIPERA_Q4K_REPACK`)
+
+The split probes priced the unpack at 7.4% of the Q6_K tile and asked what a repacked layout would
+buy. This is the real kernel: both types now keep a matrix-wide copy of their codes at one `u8` per
+weight — `w[(b * rows + r) * 256 + v]`, the exact addresses the per-call unpack writes — built on the
+first product of a tensor and reused by every later token, so the unpack leaves the token loop. The
+scales, the `dpbusd` band and the epilogue are the shipped ones, untouched. Bit-identical to the
+shipped kernel by construction (`q4k` and `q6k` arms assert `to_bits()` equality in
+`q4k_matvec_tiled_matches...` and the Q6_K tiled test), and 40 greedy tokens come out the same text.
+
+Both switches are off. The measurements say the repack loses, and they say why:
+
+| arm | shipped | repacked | delta |
+|---|---:|---:|---:|
+| Q6_K, decode 4096, step ms | 59.88 / 59.79 / 59.25 / 63.48 / 58.45 | 60.30 / 62.23 / 64.91 / 63.29 | +5.9% (median) |
+| Q4_K, decode 4096, step ms | 60.96 / 64.53 | 64.82 / 67.42 | +5.3% |
+| Q4_K, prefill chunk ms (1024 tokens) | 567.4 / 574.3 / 574.4 | 664.9 / 662.0 / 670.4 | +17% |
+| Q4_K section inside the chunk | 420.9 / 427.0 / 425.4 | 515.8 / 513.6 / 523.6 | +22% |
+
+The unpack is not what the split probe's arithmetic suggested it was, because the unpack is not the
+thing the weight stream pays for. Decode and prefill both stream the weights every token, and the
+repack makes that stream 256/210 = 1.22x wider for Q6_K and 256/144 = 1.78x wider for Q4_K. Replacing
+a few ALU ops per 4 weights with 22-78% more bytes is a loss on a bandwidth-bound path, and the
+split probe's own working-set sweep said the same thing from the other side: the Q6_K shares barely
+moved from 0.32 MB to 11.29 MB, so the kernel is issue-bound on unpack and weight-load instructions,
+but the *bytes* still have to come from somewhere, and the repack adds them.
+
+So the 2.46x ceiling is still standing, and this path does not reach it: the ceiling assumed the
+group-major layout — 64-byte weight loads, lanes holding different 16-value groups, one scale
+multiply per 8 groups — which is a different kernel from this one, not a different store of the same
+codes. That rewrite is the honest next step, and its cost is the same 1.22x (Q6_K) it always was, so
+it also has to win back the bandwidth before it can win the loop. Q4_K's 1.78x makes it a prefill
+question, and prefill's answer here is already no.
