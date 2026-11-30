@@ -15,7 +15,8 @@
 //! * **Batched decode** (continuous batching): one weight read serves B activations. llama.cpp does
 //!   the same via `n_parallel`; vipera has `logits_batch` with `MAX_BATCH = 8`.
 //!
-//! All of these are measurements, not correctness checks — all `#[ignore]`d.
+//! Every test here needs an external GGUF and is `#[ignore]`d with a reason. The always-on oracle
+//! with a checked-in reference vector lives in `logits_reference.rs` (`synthetic_fixed_sequence_logits_match_the_checked_in_reference`).
 //! To measure vipera:
 //!   VIPERA_TEST_MODEL=~/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf
 //!   cargo test -p vipera-backend-cpu --release --test win_vs_llama -- --ignored --nocapture
@@ -1234,6 +1235,7 @@ fn print_llama_hint(what: &str) {
 // sound if entry `i` of that pass answers exactly what a pass over that token alone would.
 
 #[test]
+#[ignore = "needs an external GGUF at VIPERA_TEST_MODEL; the always-on oracle is in logits_reference.rs"]
 fn logits_each_matches_single_passes() {
     let Some(path) = model_path() else {
         eprintln!("skipped: no model; set VIPERA_TEST_MODEL");

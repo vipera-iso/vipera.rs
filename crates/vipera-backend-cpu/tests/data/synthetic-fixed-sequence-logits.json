@@ -1,0 +1,1 @@
+{"source":"analytic self-contained fixture (tests/logits_reference.rs: one-hot last token 3, RMSNorm eps 1e-6, identity output projection of a hand-built F32 llama GGUF); NOT llama.cpp output","tokens":[1,2,3],"logits":[0.0,0.0,0.0,3.9999680519104004,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
