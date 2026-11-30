@@ -9,7 +9,9 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use vipera_traits::MoeOffloader;
+// Re-exported so a backend that depends only on the runtime can drive [`MoeRouter`] through its
+// [`MoeOffloader`] contract without adding a dependency edge of its own.
+pub use vipera_traits::MoeOffloader;
 
 /// Window of recent accesses kept per expert for [`MoEExpertCache::hotness`].
 const FREQ_WINDOW: usize = 64;
