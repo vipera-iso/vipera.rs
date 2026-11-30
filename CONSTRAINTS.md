@@ -72,7 +72,9 @@ welcome; adding to the count is not.
 ## Rejected performance directions (measured, do not re-run blind)
 
 Measured on the reference machine (i5-11300H, 8 threads, Qwen2.5-1.5B Q4_K_M) against
-llama.cpp `e574a17` (pp128 230.8 tok/s, tg64 37.7 tok/s). Baseline vipera: pp128 186 tok/s,
+llama.cpp `e574a17` (pp128 **217 (216–222)** tok/s, tg64 **37.5** tok/s — `docs/benchmarks.md`,
+2026-11-15 section; the older 230.8 ± 6.3 lives only in gitignored `HANDOFF.md`, a different
+window). Baseline vipera: pp128 186 tok/s,
 decode 30–33 tok/s. Full ledger in `HANDOFF.md` (local, gitignored).
 
 | Direction | Measurement | Verdict |
@@ -102,6 +104,9 @@ decode 30–33 tok/s. Full ledger in `HANDOFF.md` (local, gitignored).
 | Attention tile shape `Q_TILE x KV_TILE` 64x64, 16x64 and 32x128 (constants in `model.rs`) | 3,499-token prompt, whole-prompt `compute`, two runs per arm against the shipped 32x64 (21.96 / 23.46 s): 64x64 26.42 / 26.46 s (**+18%**), 16x64 24.15 / 27.98 s, 32x128 23.22 / 23.27 s (+4%) | rejected: 32x64 is the best of the four; attention is 42-51% of a late chunk at this depth, so a better shape would have shown |
 
 | Eight tile halves over two rows in the Q3_K band (H=8, N=2 — decode once per chunk), test-only bench arm | `bench_q3k_decode_codes`, H=2 arms interleaved: 52.93 / 53.20 / 52.93 / 53.01 ns per half against 48.30 / 47.90 / 47.95 / 47.91 for the shipped pair (**−9.6 to −11.1%, median −10.7%**) | rejected: the decode-once-per-chunk saving is ~5.7% of the band at most, and halving the rows per pass doubles the activation side per output and the activation traffic per pass — 16 accumulators were not the problem, the shape was |
+| Integer epilogue on the per-256 Q4_K band (`VIPERA_EPI_INT`, 2026-11-29) | kernel ceiling probe 1.34–1.40x (derived upper bound **+26..31% chunk** = gain × 0.765 q4k share), but 5 alternating 337-token chunk pairs with `VIPERA_TILED_A=1` on both arms: median 1.6671 → 1.6249 s (**−2.53%**, 4/5 pairs), under the 3% gate; R073 paired 95% CI [0.938, 1.020] contains 1.0; NLL t6 +0.0097 nats (owner waived the per-text ±0.003 gate explicitly) | rejected: the one-op-per-256 float collapse is worth ~2.5% end-to-end, not the derived +26..31% upper bound; the min term stays float and the i32 scale path adds 9 `vpmulld` + 2 vector stores. Ledger 2026-11-29, `rustc 1.99.1` |
+| Q6_K integer epilogue (`VIPERA_Q6K_EPI_INT`, 2026-11-29) | probe 1.173x kernel / ≈−7.4% end-to-end on cache-hot B=16 with one throttle-contaminated set discarded; shipped switch, 5 alternating 337-token pairs: median paired ratio **0.99994 (−0.01%)**, ratio of medians −0.77%, 3/5 pairs; NLL no regression (t6 −0.0035, an improvement) | rejected: the probe's gain does not transfer to the engine's B=128 path — the real form needs 8 `cvt`+`fma` per 256 block plus 16 `vpmulld` and two tables. Ledger 2026-11-29 |
+| `_R4` in-place Q4_K repack (`VIPERA_Q4K_R4`, 2026-11-29) | bit-exact (5 shapes + pure permutation, release), but 5 alternating 337-token pairs: median paired ratio **1.05398 = +5.4% slower**, 5/5 pairs; fixed-shift decode adds 45 `vpextrd` | rejected: the pre-code 10.94% scale share was an LLVM-folding artifact (above the 8.8% whole-unpack figure); the permuted layout does not pay here. Ledger 2026-11-29 |
 
 Where the time actually goes (measured, `VIPERA_PROFILE_STEP=1`): prefill chunk q4_k 68%,
 q6_k 19%, attention 5%, norm 2%, rest 6%; decode q4_k 61%, q6_k 28%, attention 7%. So attention

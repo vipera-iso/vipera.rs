@@ -5954,3 +5954,114 @@ on the KV tile order, not on how many queries share the pass), which is why it w
 `KV_TILE` arm does change the accumulation order and would have needed its own NLL row had it won.
 
 Branch `perf/tiled-a-parity`.
+
+## H1 integer epilogue on the per-256 band — below the gate — 2026-11-29
+
+Branch `perf/epilogue-int` from `9a90365`, switch `VIPERA_EPI_INT` (default off, `env_truthy`), wired
+only into `q4k_matvec_tiled_range_a`, so `VIPERA_TILED_A=1` is required to reach it. The i32
+accumulator takes the 6-bit weight scale through `vpmulld`; the min term stays in float; the float
+epilogue collapses to one `cvt`+`fma` per `(row, 256 block)`. The new
+`q4k_int_epilogue_matches_the_scalar_definition` pins that path by `to_bits`; `cargo check`,
+`cargo fmt --check` and `cargo test -p vipera-backend-cpu --lib` are clean (145 passed).
+
+Ceiling probe on the same tree (`VIPERA_EPI_PROBE`, test-only, default off): kernel **1.336 / 1.346 /
+1.404x** on my re-run (agent: 1.357 / 1.305 / 1.383x; switch-unset control 0.999x). That is an upper
+bound — the probe also cuts the loop-carried `facc` dependency.
+
+NLL, six fixed 6000-byte texts, `VIPERA_TILED_A=1`, EPI_INT off vs on, two deterministic repeats:
+`t1 −0.001898 · t2 +0.002300 · t3 +0.001870 · t4 +0.000240 · t5 −0.002601 · t6 +0.009696` nats.
+The pre-set `±0.003 nats/text` gate fails on t6. The owner explicitly accepted that delta as inside
+the already-signed `+0.45..0.69%` numeric envelope and ordered B7 to run rather than weakening a
+check silently.
+
+Chunk, 337-token prompt, `generate --max-tokens 1 --json`, `micros.compute`, 8T pinned
+`taskset -c 0-7`, five alternating pairs with the order reversed, `VIPERA_TILED_A=1` on **both**
+arms so only the epilogue differs:
+
+| pair | EPI_INT=0 (s) | EPI_INT=1 (s) | on/off |
+|---|---:|---:|---:|
+| 1 | 1.626385 | 1.665660 | 1.0242 |
+| 2 | 1.681377 | 1.572066 | 0.9350 |
+| 3 | 1.660281 | 1.606452 | 0.9676 |
+| 4 | 1.667107 | 1.624859 | 0.9747 |
+| 5 | 1.776785 | 1.763885 | 0.9927 |
+
+Median off **1.667107 s**, on **1.624859 s**, ratio **0.9747 = −2.53%** with 4/5 pairs faster.
+That is under the ≥3% gate and inside this machine's ±3% noise, so **no PR**. Codegen gate note:
+`objdump_gate.py` on `q4k_tiled_matvec_worker::<128>` is not applicable to this AVX-512 band —
+baseline `zmm=537`, vector stack `st=11 ld=10`; EPI_INT `zmm=718`, `st=13 ld=10`, plus 9 `vpmulld`
+and 9 `vpaddd`. The script's `zmm=0` rule targets a different, 256-bit kernel.
+
+Conclusion: one-op-per-256 collapse is worth ~2.5% of a chunk end-to-end, not the **+26..31% chunk**
+upper bound derived in this section as `(1.34–1.40x − 1) × 0.765` q4k share (`taskset -c 0-7
+VIPERA_THREADS=8 VIPERA_EPI_PROBE=1 cargo test --release -p vipera-backend-cpu --lib -- --ignored
+--nocapture q4k_tiled_batch128_throughput`, agent + controller re-run above). The older 1.24..1.36x
+probe in ADR-005 §5 implied +18..28% on a different tree and is not the number quoted here.
+Toolchain for this window: `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, commit `9a90365`.
+Branch closed. Next hypotheses were OE-1 (dual-int8 rows) and IK-1 (`Q8_1_R8` staging), both since
+closed at their own pre-code probes.
+
+## W-3 Q6_K integer epilogue — the probe's −7.4% does not transfer — 2026-11-29
+
+Branch `perf/q6k-epi-int`, switch `VIPERA_Q6K_EPI_INT` (default off, `env_truthy`). The six-bit weight
+scale moves into the i32 accumulator; two 16-value groups sharing one activation scale are summed
+before one `cvt`+`fma`, i.e. **eight** float steps per `(row, 256 block)`, not one. Q6_K has no min
+term — the +32 bias stays in i32. OFF keeps the original per-group float statements. New test
+`q6k_int_epilogue_matches_the_scalar_definition` compares by `to_bits`; 145 tests pass, fmt/check/
+clippy clean.
+
+B5: `objdump_gate.py` on `q6k_matvec_tiled_range::<128>` is not applicable to this AVX-512 kernel
+(baseline `zmm=305`, vector stack `st=2 ld=2`; new `zmm=604`, `st=4 ld=2`, +9 `vpmulld`), same
+class of gate note as H1.
+
+B6, six fixed 6000-byte texts (`vipera score --json`, 8T pinned), off → on:
+`t1 −0.002959 · t2 +0.001577 · t3 −0.000390 · t4 −0.001451 · t5 −0.000366 · t6 −0.003464` nats.
+No regression; t6 improves. Gate passed.
+
+B7, 337-token prompt, `generate --max-tokens 1 --json`, `micros.compute`, 8T pinned, five
+alternating pairs with reversed order, no other switch changed:
+
+| pair | off (s) | on (s) | on/off |
+|---|---:|---:|---:|
+| 1 | 1.537925 | 1.550471 | 1.0082 |
+| 2 | 1.601559 | 1.561918 | 0.9752 |
+| 3 | 1.575047 | 1.562972 | 0.9923 |
+| 4 | 1.568017 | 1.569741 | 1.0011 |
+| 5 | 1.598231 | 1.598140 | 0.9999 |
+
+Median paired ratio **0.99994 (−0.01%)**, ratio of medians 1.575047 → 1.562972 (−0.77%), 3/5 pairs
+faster. Under the ≥3% gate, inside noise — **no PR**. The probe's 1.173x / −7.4% came from a
+cache-hot B=16 kernel bench; the engine runs B=128 and the real path adds 16 `vpmulld` plus two
+coefficient tables. Same lesson as H1: a probe that deletes arithmetic prices an upper bound, not
+a delivered gain. Toolchain `rustc 1.99.1`, commit `9a90365`.
+
+## IK-2 `_R4` in-place Q4_K repack — 5.4% slower — 2026-11-29
+
+Branch `perf/q4k-r4-inplace`, switch `VIPERA_Q4K_R4` (default off, `env_truthy`), load-time
+permutation of each four-row group into the ik `_R4` plane order (8 f16 d/dmin, `scales_h`,
+`scales_l`, 512 quant bytes), decoded in the band by fixed shifts instead of `get_scale_min_k4`.
+Same 144 B/row, no GGUF type, no on-disk format. OFF passes `None` and restores the byte-identical
+GGUF path. Bit-identity is proven two ways: `q4k_r4_band_is_bit_identical_to_the_gguf_band` (5
+shapes incl. odd rows, `to_bits`) and `q4k_r4_repack_is_a_pure_byte_permutation` (inverse
+reconstruction byte-for-byte); both pass in release with the switch on. The 100-prompt end-to-end
+comparison was **not run** — not claimed.
+
+B5: gate not applicable to the AVX-512 band; relative to baseline `zmm=537` unchanged, vector stack
+`st 11→12 ld 10→12`, branches 140→308 (both arms compiled in), 45 new `vpextrd` from the
+fixed-shift decode.
+
+B7, 337-token prompt, `generate --max-tokens 1 --json`, `micros.compute`, 8T pinned, five
+alternating pairs, no other switch changed (`VIPERA_TILED_A` off — it would bypass the repacked band):
+
+| pair | off (s) | on (s) | on/off |
+|---|---:|---:|---:|
+| 1 | 1.498799 | 1.586814 | 1.0587 |
+| 2 | 1.529898 | 1.579014 | 1.0321 |
+| 3 | 1.514655 | 1.622933 | 1.0715 |
+| 4 | 1.534554 | 1.604865 | 1.0458 |
+| 5 | 1.546000 | 1.629447 | 1.0540 |
+
+Median paired ratio **1.05398 = +5.4% slower**, 5/5 pairs slower — decisively under no gate.
+The pre-code probe's 10.94% scale share was an optimistic ceiling (constant scales let LLVM fold two
+int→f32 conversions, exceeding the 8.8% measured for the *whole* unpack), and this kernel uses
+16-byte rather than ik's 32-byte loads. No PR. Toolchain `rustc 1.99.1`, commit `9a90365`.
