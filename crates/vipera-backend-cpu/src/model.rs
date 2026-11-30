@@ -1786,16 +1786,22 @@ enum RowOrder {
 }
 
 impl RowOrder {
+    /// Which order the cache uses. The answer cannot change inside a process — the switch is read
+    /// once and the rows are laid out to match — so the environment is scanned once: [`KvView::write`]
+    /// calls this per layer per position, and a 512-token prefill writes 512 × `layers` rows.
     fn from_env() -> Self {
         #[cfg(test)]
         if let Some(forced) = forced_order() {
             return forced;
         }
-        if flag("VIPERA_KV_LAYER_MAJOR") {
-            Self::LayerMajor
-        } else {
-            Self::TokenMajor
-        }
+        static ORDER: std::sync::OnceLock<RowOrder> = std::sync::OnceLock::new();
+        *ORDER.get_or_init(|| {
+            if flag("VIPERA_KV_LAYER_MAJOR") {
+                Self::LayerMajor
+            } else {
+                Self::TokenMajor
+            }
+        })
     }
 
     /// Where a token's K row starts, how far the next token's row is, and how far from K that
