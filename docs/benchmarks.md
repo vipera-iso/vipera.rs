@@ -6459,3 +6459,42 @@ multiply per 8 groups — which is a different kernel from this one, not a diffe
 codes. That rewrite is the honest next step, and its cost is the same 1.22x (Q6_K) it always was, so
 it also has to win back the bandwidth before it can win the loop. Q4_K's 1.78x makes it a prefill
 question, and prefill's answer here is already no.
+
+### 2026-11-30 — QS-1: the band's weight load is free, the broadcast is not (`SHARED_WORD_PROBE`)
+
+QS-1 asked whether loading one 32-byte window of `qs` words for four rows (`IK-2`'s load-sharing half,
+measured alone this time, with `q4k_scale_min` untouched) would move the Q4_K band. The probe
+(`SHARED_WORD_PROBE`, `#[cfg(test)]`, default off, unreachable in a release build) does the optimistic
+version of that idea rather than the literal one: each group loads row 0's 4-byte word once and one
+broadcast feeds all four rows' `dpbusd`, so the band issues two loads and two broadcasts per group
+instead of eight and eight. `bench_q4k_shared_word_probe`, B=128, five interleaved pairs, best of three
+per arm, one core (`taskset -c 2`), shape 8960x1536 and 1536x8960, `rustc 1.99.1`, commit `a358614`
+plus this probe:
+
+| arm | 8960x1536 | 1536x8960 |
+|---|---:|---:|
+| shared load, load+broadcast once per four rows | 1.4160x / 1.4332x | 1.4896x / 1.5231x |
+| **control**: shipped kernel, weight load dropped outright | **0.9899x / 0.9948x** | **0.9937x / 1.0067x** |
+
+(Two independent sessions, each a median of five interleaved pairs; both listed because the probe's
+own spread is ~2 points and the conclusion must not depend on the better run.)
+
+The control is the answer. Removing the 4-byte load and keeping the broadcast changes nothing
+(0.99x, both shapes), so there is no load to share: `vpbroadcastd zmm, m32` is one fused uop and the
+load port is not what binds this band. The 1.42x / 1.52x the idealized arm shows is the **broadcast**
+it also removed — six of eight `vpbroadcastd` per group — and no four-row sharing kernel can remove
+those: every row needs its own weight vector in the operand, and getting one from a shared 16-byte
+load costs `vpextrd` + `vpbroadcastd` per row, which is what made `_R4`/IK-2 5.4% slower.
+
+So QS-1 closes at 0% of the q4_k section against its 4% gate, and the number it leaves behind is the
+prize for the one shape that *can* amortise the broadcast: a transposed tile — weight dwords across
+16 rows, activation codes in the broadcast lane — one `dpbusd` per 16 rows. It streams the same 64
+bytes per `dpbusd` (16 rows x 4 weights) and issues a sixteenth of the `dpbusd`, which is the
+`CPU-contract` rewrite `CONSTRAINTS.md` §Rejected already points at and the 2026-11-30 repack entry
+called the honest next step. This probe is the size of that prize (broadcast ~30% of the band), not a
+forecast for any kernel built today.
+
+Baseline the same window (HEAD `a358614`, `target/release/vipera`, i5-11300H, 8T `taskset -c 0-7`,
+`VIPERA_THREADS=8`, Qwen2.5-1.5B Q4_K_M): decode step median **30.745 ms** (32.5 tok/s), q4_k 21.03 ms,
+q6_k 12.30 ms, 100 samples; prefill 510 tokens 2.74 / 2.90 / 2.80 s wall against 0.53 / 0.54 / 0.51 s
+of model load, chunk passes 514 / 553 / 542 / 552 ms per 128-token chunk (~215-250 tok/s).

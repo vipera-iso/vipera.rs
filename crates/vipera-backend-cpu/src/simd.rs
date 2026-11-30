@@ -4150,6 +4150,17 @@ static NO_UNPACK_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 #[cfg(test)]
 static TWO_ACC_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Ceiling probe for sharing the Q4_K band's weight load across four rows (QS-1): each group loads
+/// row `0`'s 4-byte code word once and one broadcast feeds all four rows' `dpbusd`, so the band
+/// issues two loads and two broadcasts per group instead of eight. Deliberately optimistic in the
+/// same way [`NO_WEIGHT_PROBE`] is: a real shared-load kernel has to get four dwords out of one
+/// 16-byte load and rebroadcast each (`vpextrd` + `vpbroadcastd`), which this probe does not pay,
+/// so a win here is an upper bound on that kernel and a loss here closes the direction.
+///
+/// Test-only: the values are wrong on purpose, so they price the load stream and nothing else.
+#[cfg(test)]
+static SHARED_WORD_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Ceiling probe for a per-256-block activation scale: accumulates the eight sub-block partial
 /// sums in `i32` (scaled by a constant, since the real scale would live in the activation) and
 /// applies one convert plus one multiply-add per (row, block) instead of four ops per
@@ -4176,6 +4187,17 @@ fn tiled_no_epi() -> bool {
     #[cfg(test)]
     {
         NO_EPI_PROBE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn tiled_shared_word() -> bool {
+    #[cfg(test)]
+    {
+        SHARED_WORD_PROBE.load(std::sync::atomic::Ordering::Relaxed)
     }
     #[cfg(not(test))]
     {
@@ -4669,13 +4691,27 @@ unsafe fn q4k_tiled_band<const N: usize>(
         // four ops per (row, sub-block) to one convert and one multiply-add per (row, block).
         let mut isum: [__m512i; N] = [_mm512_setzero_si512(); N];
         let two_acc = tiled_two_acc();
+        let shared_word = tiled_shared_word();
         for s in 0..8 {
             let mut acc: [__m512i; N] = [_mm512_setzero_si512(); N];
             let mut acc_odd: [__m512i; N] = [_mm512_setzero_si512(); N];
             for g in 0..8 {
                 let grp = s * 8 + g;
                 let codes = _mm512_loadu_si512(half_act.add(grp * 64) as *const __m512i);
-                if two_acc && g % 2 == 1 {
+                if shared_word {
+                    // One load and one broadcast per four rows, and rows of a short band follow the
+                    // same rule (`N = 1` is then exactly the real kernel). Values are wrong on
+                    // purpose except for the first row of each quad.
+                    for (q, quad) in acc.chunks_mut(4).enumerate() {
+                        let word = u32::from_le(std::ptr::read_unaligned(
+                            wq.add((band + q * 4) * 256 + grp * 4) as *const u32,
+                        )) as i32;
+                        let broadcast = _mm512_set1_epi32(word);
+                        for slot in quad.iter_mut() {
+                            *slot = _mm512_dpbusd_epi32(*slot, broadcast, codes);
+                        }
+                    }
+                } else if two_acc && g % 2 == 1 {
                     for (t, slot) in acc_odd.iter_mut().enumerate() {
                         let word = if no_weight {
                             0x1111_1111_i32
@@ -10558,6 +10594,97 @@ mod tests {
             bytes / two / 1e9,
             one / two,
         );
+    }
+
+    /// QS-1: eight 4-byte memory broadcasts per group against two, the best case for loading the
+    /// band's weight words once per four rows (see [`SHARED_WORD_PROBE`]). Five interleaved pairs
+    /// per shape, best of three in each arm, order alternating so a drifting host does not favour
+    /// one arm. The gate is 4% of the q4_k section (about 3% of a chunk): under it, a real kernel
+    /// would need the four `vpextrd` + four rebroadcasts this probe does not pay, so the direction
+    /// closes.
+    #[test]
+    #[ignore = "measurement, not a correctness check"]
+    fn bench_q4k_shared_word_probe() {
+        use std::sync::atomic::Ordering;
+        if !vnni512_available() {
+            return;
+        }
+        const B: usize = 128;
+        for &(rows, blocks) in &[(8960usize, 6usize), (1536, 35)] {
+            let cols = blocks * 256;
+            let stride = blocks * 144;
+            let mut rng = Rng(0x5eed_0d07_0000_000d);
+            let row = q4k_row(&mut rng, blocks);
+            let matrix: Vec<u8> = (0..rows).flat_map(|_| row.clone()).collect();
+            let acts: Vec<(QuantizedX, Vec<f32>)> = (0..B)
+                .map(|_| {
+                    let x: Vec<f32> = (0..cols).map(|_| rng.unit()).collect();
+                    (QuantizedX::new(&x), crate::quant::x_sums(&x))
+                })
+                .collect();
+            let xs: [&QuantizedX; B] = std::array::from_fn(|i| &acts[i].0);
+            let sums: [&[f32]; B] = std::array::from_fn(|i| acts[i].1.as_slice());
+            let mut out = vec![0.0_f32; B * rows];
+            let mut arm = |shared: bool, drop_load: bool| -> f64 {
+                SHARED_WORD_PROBE.store(shared, Ordering::Relaxed);
+                NO_WEIGHT_PROBE.store(drop_load, Ordering::Relaxed);
+                let mut best = f64::INFINITY;
+                for _ in 0..3 {
+                    let start = std::time::Instant::now();
+                    let ok = try_q4k_matvec_tiled_range::<B>(
+                        &matrix, stride, 0, rows, &xs, &sums, &mut out, None,
+                    );
+                    assert!(ok, "tiled kernel must accept this shape");
+                    std::hint::black_box(&out);
+                    best = best.min(start.elapsed().as_secs_f64());
+                }
+                best
+            };
+            let mut ratios = Vec::new();
+            for pair in 0..5 {
+                let (real, shared) = if pair % 2 == 0 {
+                    let r = arm(false, false);
+                    (r, arm(true, false))
+                } else {
+                    let s = arm(true, false);
+                    (arm(false, false), s)
+                };
+                ratios.push(real / shared);
+                println!(
+                    "shared-word probe {rows}x{cols} B={B} pair {}: real {:>7.1} ms | shared \
+                     {:>7.1} ms | {:.4}x",
+                    pair + 1,
+                    real * 1e3,
+                    shared * 1e3,
+                    real / shared
+                );
+            }
+            // Control: the shipped kernel with the weight load removed outright but the broadcast
+            // still paid. If the shared arm lands next to this one, the gain is the compiler
+            // hoisting the freed loads out of the half loop, not four rows sharing one load.
+            let mut control = Vec::new();
+            for round in 0..3 {
+                let (real, none) = if round % 2 == 0 {
+                    let r = arm(false, false);
+                    (r, arm(false, true))
+                } else {
+                    let n = arm(false, true);
+                    (arm(false, false), n)
+                };
+                control.push(real / none);
+            }
+            SHARED_WORD_PROBE.store(false, Ordering::Relaxed);
+            NO_WEIGHT_PROBE.store(false, Ordering::Relaxed);
+            ratios.sort_by(|a, b| a.partial_cmp(b).expect("ordered"));
+            let median = ratios[ratios.len() / 2];
+            control.sort_by(|a, b| a.partial_cmp(b).expect("ordered"));
+            println!(
+                "shared-word probe {rows}x{cols} B={B} median {median:.4}x = {:+.2}% of the q4k \
+                 section (control, load dropped outright: {:.4}x)",
+                (median - 1.0) * 100.0,
+                control[control.len() / 2]
+            );
+        }
     }
 
     /// How much of the Q6_K tiled kernel is epilogue. Per (row, 16-value group) it does four ops
