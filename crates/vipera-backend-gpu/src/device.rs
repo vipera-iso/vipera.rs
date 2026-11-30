@@ -5,17 +5,58 @@
 //!
 //! Contract this module upholds (the reason its `unsafe` calls are sound): a buffer is allocated on
 //! the device of the context that made it, is only ever passed to kernels loaded from that context's
-//! module, and is not touched from the host except through the copy methods below, which synchronise
-//! the stream first.
+//! module, and is not touched from the host except through the copy methods below, which enqueue
+//! their copies on the same stream so later launches see the data. They do not wait for the device:
+//! [`Device::synchronize`] is the explicit host-side wait a caller needs before reading results.
 
 use std::sync::Arc;
 
+use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
 use vipera_errors::ViperaError;
 
 use crate::q4k;
+
+/// Lowest compute capability the kernels can run on: the int8 matvec path uses `__dp4a`, introduced
+/// on Pascal sm_61. Below that a compiled module would fail to load at open time, so refuse by name.
+const MIN_COMPUTE_CAPABILITY: (i32, i32) = (6, 1);
+const MIN_CAPABILITY_REASON: &str =
+    "the int8 matvec kernels use __dp4a, which needs Pascal sm_61 or newer";
+
+/// Check the device capability before compiling kernels, so the reason is named at open time rather
+/// than surfacing as an opaque NVRTC or module-load failure.
+fn require_compute_capability(major: i32, minor: i32) -> Result<(), ViperaError> {
+    if (major, minor) < MIN_COMPUTE_CAPABILITY {
+        return Err(ViperaError::unsupported(format!(
+            "CUDA compute capability {major}.{minor} is below {}.{}: {MIN_CAPABILITY_REASON}",
+            MIN_COMPUTE_CAPABILITY.0, MIN_COMPUTE_CAPABILITY.1
+        )));
+    }
+    Ok(())
+}
+
+/// Turn a dynamic shared-memory request into a launch config value, refusing one that the device
+/// cannot give a block instead of letting the driver reject the launch later.
+fn checked_shared_bytes(
+    bytes: usize,
+    device_limit: usize,
+    kernel: &str,
+    remedy: &str,
+) -> Result<u32, ViperaError> {
+    if bytes > device_limit {
+        return Err(ViperaError::infeasible(format!(
+            "{kernel} asks for {bytes} bytes of dynamic shared memory, above this device's \
+             {device_limit}-byte CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK limit; {remedy}"
+        )));
+    }
+    u32::try_from(bytes).map_err(|_| {
+        ViperaError::invalid_argument(format!(
+            "{kernel} shared-memory request of {bytes} bytes does not fit a launch config"
+        ))
+    })
+}
 
 /// A CUDA context with the backend's kernels already compiled into it.
 #[derive(Clone)]
@@ -32,6 +73,9 @@ pub struct Device {
     pub(crate) q4k_matvec_q8_batch: Arc<CudaFunction>,
     /// The elementwise and attention kernels that make a whole layer possible.
     pub(crate) ops: Ops,
+    /// `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK`, read once at open and used to cap every
+    /// dynamic shared-memory request before a launch is attempted.
+    pub(crate) max_shared_mem_bytes: usize,
 }
 
 /// One handle per kernel in `layer.cu`.
@@ -65,6 +109,29 @@ impl Device {
     pub fn open(ordinal: usize) -> Result<Self, ViperaError> {
         let context = CudaContext::new(ordinal).map_err(|error| {
             ViperaError::unsupported(format!("no CUDA device {ordinal}: {error}"))
+        })?;
+        let major = context
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .map_err(|error| {
+                ViperaError::unsupported(format!("cannot read the compute capability: {error}"))
+            })?;
+        let minor = context
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .map_err(|error| {
+                ViperaError::unsupported(format!("cannot read the compute capability: {error}"))
+            })?;
+        require_compute_capability(major, minor)?;
+        let max_shared = context
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)
+            .map_err(|error| {
+                ViperaError::unsupported(format!(
+                    "cannot read CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: {error}"
+                ))
+            })?;
+        let max_shared_mem_bytes = usize::try_from(max_shared).map_err(|_| {
+            ViperaError::internal(format!(
+                "the device reported a negative shared-memory limit: {max_shared}"
+            ))
         })?;
         let stream = context.default_stream();
         let mut loaded = Vec::new();
@@ -118,6 +185,7 @@ impl Device {
             q6k_matvec: q6k,
             q4k_matvec_q8_batch: batch,
             ops,
+            max_shared_mem_bytes,
         })
     }
 
@@ -337,12 +405,24 @@ impl Device {
                 shape.head_dim
             )));
         }
+        // The scores, then one reduction slot per thread: the softmax pass writes
+        // `partials[tid]` for every thread in the block, not only the warps.
+        let shared = positions
+            .checked_add(shape.head_dim)
+            .and_then(|values| values.checked_mul(4))
+            .ok_or_else(|| {
+                ViperaError::invalid_argument("attention shared-memory size overflowed")
+            })?;
+        let shared_mem_bytes = checked_shared_bytes(
+            shared,
+            self.max_shared_mem_bytes,
+            "attention_decode",
+            "use attention_split with a smaller chunk",
+        )?;
         let config = LaunchConfig {
             grid_dim: (shape.heads as u32, 1, 1),
             block_dim: (shape.head_dim as u32, 1, 1),
-            // The scores, then one reduction slot per thread: the softmax pass writes
-            // `partials[tid]` for every thread in the block, not only the warps.
-            shared_mem_bytes: ((positions + shape.head_dim) * 4) as u32,
+            shared_mem_bytes,
         };
         let positions = positions as i32;
         let heads = shape.heads as i32;
@@ -409,11 +489,21 @@ impl Device {
             )));
         }
         let warps = shape.head_dim / 32;
-        let shared = (shape.head_dim + group * warps + 2 * group) * 4;
+        let shared = (shape.head_dim + group * warps + 2 * group)
+            .checked_mul(4)
+            .ok_or_else(|| {
+                ViperaError::invalid_argument("shared attention shared-memory size overflowed")
+            })?;
+        let shared_mem_bytes = checked_shared_bytes(
+            shared,
+            self.max_shared_mem_bytes,
+            "attention_decode_shared",
+            "use attention_split with a smaller chunk",
+        )?;
         let config = LaunchConfig {
             grid_dim: (shape.kv_heads as u32, 1, 1),
             block_dim: ((group * shape.head_dim) as u32, 1, 1),
-            shared_mem_bytes: shared as u32,
+            shared_mem_bytes,
         };
         let positions = positions as i32;
         let heads = shape.heads as i32;
@@ -482,11 +572,27 @@ impl Device {
             )));
         }
         let warps = shape.head_dim / 32;
-        let shared = (shape.head_dim + group * chunk + group * warps + 2 * group) * 4;
+        let shared = shape
+            .head_dim
+            .checked_add(group.checked_mul(chunk).ok_or_else(|| {
+                ViperaError::invalid_argument("split attention shared-memory size overflowed")
+            })?)
+            .and_then(|values| values.checked_add(group * warps))
+            .and_then(|values| values.checked_add(2 * group))
+            .and_then(|values| values.checked_mul(4))
+            .ok_or_else(|| {
+                ViperaError::invalid_argument("split attention shared-memory size overflowed")
+            })?;
+        let shared_mem_bytes = checked_shared_bytes(
+            shared,
+            self.max_shared_mem_bytes,
+            "attention_split",
+            "reduce the chunk and use more split blocks",
+        )?;
         let config = LaunchConfig {
             grid_dim: (shape.kv_heads as u32, chunks as u32, 1),
             block_dim: ((group * shape.head_dim) as u32, 1, 1),
-            shared_mem_bytes: shared as u32,
+            shared_mem_bytes,
         };
         let positions = positions as i32;
         let chunk = chunk as i32;
@@ -696,5 +802,76 @@ impl<T: cudarc::driver::DeviceRepr + Clone> DeviceBuffer<T> {
             .stream
             .clone_dtoh(&self.slice)
             .map_err(|error| ViperaError::internal(format!("copy to the host failed: {error}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{checked_shared_bytes, require_compute_capability};
+    use vipera_errors::ViperaError;
+
+    #[test]
+    fn capability_gate_accepts_the_floor_and_names_why_it_refuses_below_it() {
+        require_compute_capability(6, 1).expect("sm_61 is the floor");
+        require_compute_capability(7, 5).expect("a newer device is fine");
+        let error = require_compute_capability(6, 0).unwrap_err();
+        match error {
+            ViperaError::Unsupported { message } => {
+                assert!(message.contains("6.0"), "{message}");
+                assert!(message.contains("6.1"), "{message}");
+                assert!(message.contains("__dp4a"), "{message}");
+            }
+            other => panic!("expected unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shared_memory_at_the_device_limit_is_accepted() {
+        assert_eq!(
+            checked_shared_bytes(49_152, 49_152, "attention_decode", "use a smaller chunk")
+                .expect("exactly the limit fits"),
+            49_152
+        );
+    }
+
+    #[test]
+    fn shared_memory_over_the_limit_names_the_kernel_and_the_remedy() {
+        let error = checked_shared_bytes(
+            49_156,
+            49_152,
+            "attention_decode",
+            "use attention_split with a smaller chunk",
+        )
+        .unwrap_err();
+        match error {
+            ViperaError::Infeasible { message } => {
+                assert!(message.contains("attention_decode"), "{message}");
+                assert!(message.contains("49156"), "{message}");
+                assert!(message.contains("49152"), "{message}");
+                assert!(message.contains("MAX_SHARED_MEMORY_PER_BLOCK"), "{message}");
+                assert!(message.contains("smaller chunk"), "{message}");
+            }
+            other => panic!("expected infeasible, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_shared_memory_request_is_never_truncated_into_a_launch_config() {
+        let error = checked_shared_bytes(
+            usize::MAX,
+            usize::MAX,
+            "attention_split",
+            "reduce the chunk",
+        )
+        .unwrap_err();
+        match error {
+            ViperaError::InvalidArgument { message } => {
+                assert!(
+                    message.contains("does not fit a launch config"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected invalid_argument, got {other:?}"),
+        }
     }
 }
