@@ -229,3 +229,46 @@ fn tiny_synthetic_model_always_runs_a_forward_pass() {
         "the same synthetic input must produce bit-identical logits"
     );
 }
+
+#[test]
+fn a_failed_chunk_hands_the_kv_buffer_back() {
+    let bytes = tiny_synthetic_gguf();
+    let file = GgufFile::parse(&bytes).expect("hand-built synthetic GGUF parses");
+    let mut backend = CpuBackend::from_bytes(bytes, &file).expect("synthetic model loads");
+    let bytes_per_token = backend.config().kv_bytes_per_token();
+    let block = TOKENS_PER_BLOCK as usize * bytes_per_token as usize;
+
+    for range in [false, true] {
+        let mut kv = vec![0u8; block];
+        // Block 5 is past the end of a one-block buffer, so the batch kernel refuses the step
+        // before writing anything — after the caller's buffer has been taken out of the context.
+        let table = [5u32];
+        let mut context = ForwardContext {
+            tokens: &[],
+            new_tokens: &[1, 2],
+            first_position: 0,
+            block_table: &table,
+            kv: &mut kv,
+            tokens_per_block: TOKENS_PER_BLOCK,
+            bytes_per_token,
+        };
+        let result = if range {
+            backend.logits_range(&mut context).map(|rows| rows.len())
+        } else {
+            backend.logits(&mut context).map(|row| row.len())
+        };
+        assert!(
+            result.is_err(),
+            "an out-of-range block has to fail the step"
+        );
+        assert_eq!(
+            context.kv.len(),
+            block,
+            "the failed step has to hand the caller's KV buffer back"
+        );
+        assert!(
+            context.kv.iter().all(|byte| *byte == 0),
+            "a refused step must not write into the buffer"
+        );
+    }
+}
