@@ -6613,3 +6613,65 @@ to a path that does not pad it to sixteen — either the per-entry path the 2026
 at 2.25x (which is within rounding, not bit-identical, so it is a numeric-policy switch needing the
 owner), or a tile narrowed to the real row count (which keeps the order and can be bit-identical).
 Keep it if the 8k step falls by >= 20%; drop it below that.
+
+### The one-row decode lever, closed — 2026-12-01
+
+The section above left one hypothesis open: dispatch a one-row decode to a path that does not pad it to
+sixteen. Four attempts at the attention phase were run and measured; three are closed, and the fourth
+is the one that survived. Every arm ran on a box that was **not** quiet (a 95%-CPU process, so the
+absolute milliseconds sit above the clean numbers earlier in this file), and every comparison below is
+A/B interleaved inside one session against the same prompt, 7248 tokens, ctx 8192, `VIPERA_THREADS=8`,
+so only the **ratio** is a result. Prompt, model and binary are identical within a pair.
+
+**Narrowing the tile loses.** The per-entry path already exists (`VIPERA_ATTN_QBLOCK=0`) and needs no
+new kernel, so this was measurable without writing code. Three pairs:
+
+| arm | attention (3 pairs) | decode step |
+|---|---:|---:|
+| tile, 16-row padded (default) | 23.04 / 22.24 / 22.42 ms | 61.56 / 60.51 / 61.02 ms |
+| per-entry (`QBLOCK=0`) | 28.07 / 28.76 / 30.16 ms | 63.67 / 67.07 / 71.11 ms |
+
+The unpadded path is **22–35% slower** at attention. The sixteen-row padding is not the cost; the cost
+is the work each row pays on its own, and the tile shares it. The hypothesis as written is false.
+
+**Splitting the history across workers buys nothing.** `VIPERA_ATTN_KV_SPLIT=1` against the default,
+three pairs: attention 32.55 ms median against 33.51 ms, step 87.29 against 90.79 ms — 3–4%, and the
+sign flips between pairs. It stays opt-in, as it already was.
+
+**Widening the softmax exponent is slower.** The softmax pass is the only part of attention no earlier
+arm had touched, so it was priced before it was written: turning off the polynomial exponential
+(`VIPERA_FAST_SOFTMAX=0`, libm instead) moved attention from 31.61 / 32.95 ms to 38.12 / 39.16 ms, so
+the whole exponential pass is ~6–7 ms of a 33 ms attention, ~7% of a step. Doubling it was therefore
+worth at most ~3.5 ms, and both lanes of the polynomial are already one AVX2 vector. A sixteen-lane
+AVX-512 kernel was written anyway — same polynomial, same round-by-magic trick, same Horner order, and
+the same two eight-lane accumulator groups so the total does not move — and it **lost**: 8192 values
+took 5 µs in eight lanes against 6 µs in sixteen (**0.85x**) over eight interleaved rounds, and the
+step could not tell the arms apart (86.75 / 86.16 / 95.35 ms against 88.02 / 89.81 / 86.99 ms). It was
+reverted, not shipped: a 512-bit operation costs more than a chain of six multiply-adds per value buys
+back.
+
+**A smaller tile is slower, which separates two causes that looked alike.** Per-tile phases were priced
+on the Qwen2.5-1.5B shape: reading 64 positions in place costs 1.16 µs, zero-filling and storing
+`keys_f32` 1.83 µs, storing `values_f32` 0.86 µs — materialization is 2.31x the read, and at 7168 tiles
+per token that is **8.33 ms of reading against 19.24 ms of writing `f32`**. If that were a capacity
+problem, a tile of 16 (working set 8 KB, inside L1) would be faster. It is not:
+
+| `KV_TILE` | attention | decode step |
+|---|---:|---:|
+| 64 (default) | 31.57 / 32.40 / 33.72 ms | 84.46 / 85.43 / 90.58 ms |
+| 16 | 36.76 / 36.64 / 37.59 ms | 90.00 / 91.49 / 91.29 ms |
+
+Thirteen percent slower: four times the tiles, bookkeeping per tile, and a walk with no continuity. So
+the 19.24 ms is the **volume** of stores, not where they land — which is what keeps the last lever
+open: a kernel that decodes K and V inside the multiply and never stores them as `f32` removes all of
+it, and only that.
+
+**What survives, with its gate.** The score GEMM reads `keys_f32` in `[dim][key]` order and each output
+is one fused multiply-add chain in dimension order (`gemm_avx512`), so a fused kernel that reads f16
+rows directly keeps the bits only if it transposes sixteen keys into lanes **in registers** before the
+multiply. That is the whole design: no `keys_f32`, no `values_f32`, transpose per sixteen keys, and the
+existing `fold_pad` unchanged so the reduction order still does not depend on how many tokens share a
+pass. Predicted: 2x attention takes a step from 88 to ~70 ms at 8k (**1.25x**) and from 186–259 to
+110–140 ms at 28.4k (**1.8–2.3x**); attention at its traffic floor would be 1.45x and ~2.4x. Threshold
+set before code: **keep it at >= 1.5x attention**, drop it below, and drop it if the parity suite shows
+the bits moved without a `tolerance` label and the owner's signature.
