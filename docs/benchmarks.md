@@ -6525,3 +6525,91 @@ Baseline the same window (HEAD `a358614`, `target/release/vipera`, i5-11300H, 8T
 `VIPERA_THREADS=8`, Qwen2.5-1.5B Q4_K_M): decode step median **30.745 ms** (32.5 tok/s), q4_k 21.03 ms,
 q6_k 12.30 ms, 100 samples; prefill 510 tokens 2.74 / 2.90 / 2.80 s wall against 0.53 / 0.54 / 0.51 s
 of model load, chunk passes 514 / 553 / 542 / 552 ms per 128-token chunk (~215-250 tok/s).
+
+## B0 2026-12-01 and the Q6_K decode lead: it closes at 33.6 GB/s — 2026-12-01
+
+**Why this section exists.** `perf/QUEUE.md`'s newest entries leave one open question from 2026-11-30:
+"`output` Q6_K measured 11.7 ms/step at 16.3 GB/s, while 5.2 ms was once achieved; reproduce the old
+5.2 ms with that exact bench before writing a kernel, because if the old figure was measured on a
+different path the 'regression' is a path mismatch." It was. No kernel was written.
+
+**B0, today, same machine and model** (i5-11300H, 8T `taskset -c 0-7`, `VIPERA_THREADS=8`,
+Qwen2.5-1.5B Q4_K_M, release `target/release/vipera` at `fe8b7c0`):
+
+| pass | ms | q4_k | q6_k | attention | rest |
+|---|---:|---:|---:|---:|---:|
+| decode step (median of 8 samples, 100 tokens) | 29.0–32.5 (median **30.9**) | 17.4–19.5 (60%) | 10.0–10.6 (34%) | 1.35 (5%) | 0.5 (1%) |
+| prefill chunk, 128 tokens (4 full chunks) | 517.4 / 525.1 / 533.2 / 481.8 (median **521.3** = 245.6 tok/s) | 386.7 (75%) | 93.2 (18%) | 13.7–27.0 (3–5%) | 7% |
+
+Command: `taskset -c 0-7 env VIPERA_THREADS=8 VIPERA_PROFILE_STEP=1 ./target/release/vipera generate
+~/.vipera/models/qwen2.5-1.5b-instruct-q4_k_m.gguf --prompt … --max-tokens 100 --temperature 0 --json`
+(11-token prompt for decode, a 2200-byte repeated sentence for the chunk). Reported 31.15 tok/s.
+
+**The exact bench the queue asked for** (`pooled_matvec_throughput_by_tensor_type`, release, pinned,
+8T): `output (Q6_K)` 151936x1536, 191.4 MB — spawned **5.6 ms / 34.36 GB/s**, pooled **5.8 ms /
+33.08 GB/s**. `ffn_down (Q6_K)` 1536x8960, 11.3 MB — 25.6 GB/s pooled. `ffn_gate (Q4_K)` 8960x1536 —
+48.1 GB/s pooled. In the engine, per `VIPERA_PROFILE_WIDTHS=1`: `Q6_K b1 151936x1536` **5.694 ms/call,
+33.6 GB/s**, `Q6_K b1 1536x8960` 0.358 ms/call, 31.5 GB/s.
+
+So the Q6_K output projection does 33-34 GB/s today — the 5.2 ms figure. The 11.7 ms that started the
+lead was the **q6_k profile slice**, which sums every Q6_K product of a pass (`output` plus the
+`ffn_down` rows), not one call, and the two were compared as if they were the same measurement.
+**Verdict: closed, path mismatch, nothing to fix.** What stays open: the shape table's call counts are
+aggregated over prefill *and* decode passes, so they do not reconstruct the 10 ms slice (28 `ffn_down`
+calls at 0.358 ms would be 10 ms before `output`'s 5.7 ms). Closing that needs per-call attribution;
+it is not a kernel question and no kernel was written.
+
+**What is left, as a ceiling, from today's shares** (derived; the phase shares above, the 43 GB/s
+read ceiling from `simd.rs`, and the 742–759 GFLOPS `vpdpbusd` roof at 8T from the 2026-11-30
+section). The file holds 169 Q4_K and 29 Q6_K tensors (28 `ffn_down` + `output`), and of the 1.31B
+transformer parameters the Q6_K ones are 0.386B + 0.233B = 0.619B, so the Q4_K matvecs carry
+**0.925B** parameters: one 128-token chunk is 2 x 0.925e9 x 128 = 237 GFLOP in 386.7 ms = **612
+GFLOPS, ~82% of the 742–759 GFLOPS instruction roof** (4T roof is 630–683, and this run is pinned to
+8T). That number is the answer to "where does the prefill gap go": four fifths of it is not there to
+take, and the part that is (q6_k at ~57% of the roof, ~18% of a chunk) is the group-major rewrite
+`perf/QUEUE.md` QK-1 already named, with its 1.22x bytes attached.
+
+| bound | prefill chunk | decode step |
+|---|---:|---:|
+| every remaining lever at its own measured roof (q4k 100%, q6k 100%, non-matmul halved) | ~1.3x | ~1.28x |
+| matvec at zero cost (Amdahl on today's shares) | ~14x | ~17x |
+
+A 100x request is therefore two orders of magnitude outside what any loop-level change can be, on
+this machine, whatever the kernel: even a free matmul caps at 14–17x and the engine would then spend
+all its time in attention, rope, kv_write and elem.
+
+## Decode at depth: attention goes from 5% to 70% of the step — 2026-12-01
+
+Same binary, machine and model as the section above; prompts of **7,757** tokens (`--ctx 8192`) and
+**28,405** tokens (`--ctx 32768`), `VIPERA_PROFILE_STEP=1`, `--temperature 0`, 8T pinned. Shares are
+within-run ratios, so they survive this machine's drift; the absolute ms are one load window.
+
+| depth | decode step | q4_k | q6_k | attention | attention ms |
+|---|---:|---:|---:|---:|---:|
+| 11 tokens | 30.9 (median of 8) | 17.4 (60%) | 10.0 (34%) | 5% | 1.35 |
+| 7,757 | 47.5 / 48.3 / 49.1 | 18.6–18.9 (39%) | 10.5 (22%) | 38% | 17.9–18.4 |
+| 28,405 | 185.8 / 222.6 / 259.3 | 43.6–47.7 (18–20%) | 27.7–29.1 (11–12%) | **68–70%** | **150.3–181.5** |
+
+The model's own phases barely move with depth (q4_k 17.4 → 18.6 → 43.6 ms, and the 28k figure is the
+same kernel under the longer KV walk), so **the entire 47 → 220 ms growth is attention**. Prefill at
+depth says the same: chunks 61–62 of the 7,757-token prompt are 820–832 ms per 128 tokens with
+attention at 300–305 ms (**37%**), q4_k 410 ms (50%), q6_k 96 ms (12%).
+
+**Where the 150 ms at 28.4k is not going.** 12 heads x 28,405 keys x 128 dim x 2 (score and fold)
+x 2 FLOP = 174 MFLOP a layer, 4.9 GFLOP a step in 0.150 s = **~32 GFLOPS, ~8% of the machine's FMA
+peak**. The bytes: 28 layers x 2 KV heads x 28,405 positions x 128 x 2 B x 2 (K and V) = **815 MB a
+step** in 0.150 s = **5.4 GB/s, ~13% of the 43 GB/s ceiling**. So neither the multiplier nor the read
+ceiling binds this phase — it is the *shape*: decode has one query row per head, the attention tile
+works in 16-row units, and fifteen sixteenths of its work is padding.
+
+**Not measured, and why.** The two switches that would address that were run at 8k and thrown away:
+`VIPERA_ATTN_DECODE_ENTRY=1` read attention 18.98 ms (baseline 18.6, i.e. no gain) and `--kv-type
+q8_0` read 27–46 ms, while `q4_k` in those same arms read 28.6 and 34.9 ms against a clean 18.6. The
+box was at load average 3.6 with a 95%-CPU process, so both arms are throttled and **not results**.
+They need a quiet box before either is called a lever.
+
+**Hypothesis this leaves, for the next loop (threshold set before code):** dispatch the one-row decode
+to a path that does not pad it to sixteen — either the per-entry path the 2026-11-30 section measured
+at 2.25x (which is within rounding, not bit-identical, so it is a numeric-policy switch needing the
+owner), or a tile narrowed to the real row count (which keeps the order and can be bit-identical).
+Keep it if the 8k step falls by >= 20%; drop it below that.
