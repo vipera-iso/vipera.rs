@@ -6675,3 +6675,64 @@ pass. Predicted: 2x attention takes a step from 88 to ~70 ms at 8k (**1.25x**) a
 110–140 ms at 28.4k (**1.8–2.3x**); attention at its traffic floor would be 1.45x and ~2.4x. Threshold
 set before code: **keep it at >= 1.5x attention**, drop it below, and drop it if the parity suite shows
 the bits moved without a `tolerance` label and the owner's signature.
+
+### The fused one-read tile: bit-identical, and slower — 2026-12-01
+
+The section above left one lever open with its gate written down: decode K and V inside the multiply
+so neither `keys_f32` nor `values_f32` is ever stored, keep the bits, and keep it only at **>= 1.5x
+attention**. It was written. It is bit-identical. It is **0.82x**, so it was reverted, and this is
+the record.
+
+**What was built.** Two kernels in `simd.rs`:
+
+- `qk_scores_f16` — the score tile straight from the key rows: sixteen keys and sixteen dimensions
+  at a time through `transpose16x16_ps` (the register transpose the tile's store already used), then
+  one fused multiply-add chain per output element in dimension order. The padded columns are masked
+  in the load and the store, so `scores` keeps the zero the walk wrote and the softmax pass sees the
+  same tile.
+- `pv_fold_f16` — the value fold straight from the value rows, four vectors per pass: no transpose,
+  because a value row is already `[dim]` and contiguous.
+
+Both take the same four-row block `gemm_avx512` walks and the same chain order, so a row's
+arithmetic is the one it would have been given there; the f16 → f32 conversion is exact, so the
+operands are the floats the materialised path stores. `model.rs` skipped both buffers and the zero
+fill when the layout is f16, and kept every padded width (`fold_pad`) and the `fold_kv_block` merge
+untouched. A switch, `VIPERA_ATTN_FUSED` (default on), made the two arms one binary.
+
+**The bits do not move.** `attention_output_bits_hash` prints `0929ad7cec6c87a5` for the single-block
+run — the hash the build before the change printed over the same 27 shape/history/width cases — and
+`kv_blocks_give_a_position_the_same_bits_at_any_chunk_size`, `..._at_any_worker_count` and
+`..._stay_within_rounding_of_the_unsplit_walk` all pass. A new test,
+`fused_f16_attention_is_the_materialised_tile_bit_for_bit`, holds the pair against
+`f16_rows_to_f32_transposed` + `gemm` bit for bit over 1-8 rows, head dimensions 16/32/64/128 and
+folds either side of the padding (1-64). Nothing here needed a `tolerance` label or a signature.
+
+**The measurement.** One binary, one prompt (7248 tokens, `--ctx 8192`), `VIPERA_THREADS=8`, pinned,
+`VIPERA_PROFILE_STEP=1`, three interleaved pairs with the order reversed on the even one. The box was
+quiet for a change (load average 1.0 on eight cores, no other job), so the absolute milliseconds are
+comparable, not just the ratios. Decode step 3:
+
+| arm | attention | decode step |
+|---|---:|---:|
+| fused, both signals | 27.18 / 28.91 / 29.54 ms | 67.56 / 70.93 / 73.76 ms |
+| materialised (default) | 23.71 / 23.70 / 24.28 ms | 66.11 / 66.27 / 68.44 ms |
+
+Attention is **14.6 / 22.0 / 21.7% slower**, median 28.91 against 23.71 ms = **0.82x**; the step pays
+2.2 / 7.0 / 7.8%. The gate asked for 1.5x the other way.
+
+**Why the 19.24 ms was not the stores.** The materialised tile pays the decode — `cvtph` and the
+transpose — **once per tile** and shares it across every query row in the pass. The fused kernel pays
+it once per four-row block instead, and in exchange it swaps a plain 64-byte vector load of
+`keys_f32` for that transpose's ~16 converts and ~50 shuffles. With one query row (decode) that is
+the same number of transposes and *more* work in the inner loop; the 8 KB memset and the 8 KB store
+the fusion removes are the cheap half of the 1.83 µs. So the phase is ALU-bound, and materialising is
+how this kernel amortises it — the opposite of what the earlier split suggested. The 13%
+`KV_TILE` 64 → 16 result pointed at *volume*, but volume of what the kernel recomputes, not of what it
+writes.
+
+**What this closes, and the only variant left.** The fused re-decode is not a lever for the decode
+step; the remaining 19.24 ms is the price of the amortisation and has no candidate behind it. Fusing
+the value fold alone is coherent — it has no transpose and only saves the `values_f32` store (0.86 of
+3.85 µs a block) — but its ceiling is far under the 1.5x gate that was fixed before code, so it was
+not written. Nothing in the attention-8k step changed: the tile and the KV blocks remain the shipped
+kernels.
